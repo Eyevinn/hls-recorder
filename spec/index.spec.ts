@@ -2137,3 +2137,91 @@ describe("HLSRecorder, when ", () => {
 
   it("should record Live type HLS stream, ----- ", async () => {});
 });
+
+// HLSRecorder: sessionId
+describe("HLSRecorder, when a sessionId is provided,", () => {
+  let mockHLSSource: MockLiveM3U8Generator;
+  beforeEach(() => {
+    jasmine.clock().install();
+    mockHLSSource = new MockLiveM3U8Generator();
+    const config: ISetMultiVariantInput = {
+      videoTracks: vTracks,
+      audioTracks: [],
+      subtitleTracks: [],
+    };
+    mockHLSSource.setMultiVariant(config);
+    mockHLSSource.setInitPlaylistData({
+      MSEQ: 0,
+      DSEQ: 0,
+      TARGET_DUR: 10,
+      START_ON: 0,
+      END_ON: 6,
+    });
+    nock(mockBaseUri)
+      .persist()
+      .get("/live/master.m3u8")
+      .reply(200, mockHLSSource.getMultiVariant())
+      .get("/live/level_0.m3u8")
+      .reply(200, () => {
+        const m3u8 = mockHLSSource.getMediaPlaylistM3U8(EnumStreamType.LIVE, "video-500500");
+        mockHLSSource.shiftSegments("video-500500", 1);
+        mockHLSSource.pushSegments("video-500500", 1);
+        return m3u8;
+      })
+      .get("/live/level_1.m3u8")
+      .reply(200, () => {
+        const m3u8 = mockHLSSource.getMediaPlaylistM3U8(EnumStreamType.LIVE, "video-700700");
+        mockHLSSource.shiftSegments("video-700700", 1);
+        mockHLSSource.pushSegments("video-700700", 1);
+        return m3u8;
+      });
+  });
+  afterEach(() => {
+    jasmine.clock().uninstall();
+    nock.cleanAll();
+  });
+
+  it("should include the sessionId in the emitted mseq-increment payload", async () => {
+    let LAST_RETURNED_EVENT_DATA: IMseqIncrementEventPayload | any;
+    const recorder = new HLSRecorder(
+      mockLiveUri,
+      {
+        recordDuration: 120,
+        windowSize: -1,
+        vod: true,
+      },
+      "xyz-session-123"
+    );
+    recorder.on("mseq-increment", async (data: IMseqIncrementEventPayload) => {
+      LAST_RETURNED_EVENT_DATA = data;
+    });
+    recorder.on("error", (err: any) => {
+      throw new Error("Something Bad Happend (>.<)" + err);
+    });
+
+    spyOn(recorder, "_timer").and.callFake(() => Promise.resolve());
+    await recorder.start();
+
+    expect(LAST_RETURNED_EVENT_DATA.sessionId).toBe("xyz-session-123");
+  });
+
+  it("should keep current behavior when no sessionId is provided (sessionId is undefined)", async () => {
+    let LAST_RETURNED_EVENT_DATA: IMseqIncrementEventPayload | any;
+    const recorder = new HLSRecorder(mockLiveUri, {
+      recordDuration: 120,
+      windowSize: -1,
+      vod: true,
+    });
+    recorder.on("mseq-increment", async (data: IMseqIncrementEventPayload) => {
+      LAST_RETURNED_EVENT_DATA = data;
+    });
+    recorder.on("error", (err: any) => {
+      throw new Error("Something Bad Happend (>.<)" + err);
+    });
+
+    spyOn(recorder, "_timer").and.callFake(() => Promise.resolve());
+    await recorder.start();
+
+    expect(LAST_RETURNED_EVENT_DATA.sessionId).toBeUndefined();
+  });
+});

@@ -130,6 +130,7 @@ export interface IMseqIncrementEventPayload {
   allPlaylistSegments: ISegments;
   type: PlaylistType;
   cookieJar: CookieJar;
+  sessionId?: string;
 }
 
 const FAIL_TIMEOUT: number = 3000;
@@ -175,10 +176,12 @@ export class HLSRecorder extends EventEmitter {
   shouldEmitt: boolean | null;
   currSourceSegCount: number;
   additionalSourcePlaylistInfo: IAdditionalPlaylistInfo;
+  sessionId?: string;
 
-  constructor(source: any, opts: IRecorderOptions) {
+  constructor(source: any, opts: IRecorderOptions, sessionId?: string) {
     super();
     this.serverStarted = false;
+    this.sessionId = sessionId;
     this.cookieJar = new CookieJar();
     this.targetWindowSize = opts.windowSize ? opts.windowSize : -1;
     this.targetRecordDuration = opts.recordDuration ? opts.recordDuration : -1;
@@ -329,6 +332,7 @@ export class HLSRecorder extends EventEmitter {
               allPlaylistSegments: this.segments,
               type: this.sourcePlaylistType,
               cookieJar: this.cookieJar,
+              sessionId: this.sessionId,
             });
           }
         }
@@ -359,6 +363,7 @@ export class HLSRecorder extends EventEmitter {
           allPlaylistSegments: this.segments,
           type: this.sourcePlaylistType,
           cookieJar: this.cookieJar,
+          sessionId: this.sessionId,
         });
         this.stopPlayhead();
       }
@@ -401,6 +406,7 @@ export class HLSRecorder extends EventEmitter {
               allPlaylistSegments: this.segments,
               type: this.sourcePlaylistType,
               cookieJar: this.cookieJar,
+              sessionId: this.sessionId,
             });
           }
           this.stopPlayhead();
@@ -424,6 +430,7 @@ export class HLSRecorder extends EventEmitter {
                 allPlaylistSegments: this.segments,
                 type: this.sourcePlaylistType,
                 cookieJar: this.cookieJar,
+                sessionId: this.sessionId,
               });
             }
           }
@@ -530,6 +537,7 @@ export class HLSRecorder extends EventEmitter {
             allPlaylistSegments: this.segments,
             type: this.sourcePlaylistType,
             cookieJar: this.cookieJar,
+            sessionId: this.sessionId,
           });
         }
         this.shouldEmitt = false;
