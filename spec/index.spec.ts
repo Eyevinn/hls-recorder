@@ -2225,3 +2225,112 @@ describe("HLSRecorder, when a sessionId is provided,", () => {
     expect(LAST_RETURNED_EVENT_DATA.sessionId).toBeUndefined();
   });
 });
+
+// HLSRecorder: forceMediaSequenceSync (demuxed, non-aligning media-sequences)
+describe("HLSRecorder, when a demuxed source has video/audio media-sequences that never align,", () => {
+  // Builds a demuxed LIVE source where the audio variant carries a constant
+  // media-sequence offset relative to the video variants, so the two media
+  // types never share the same media-sequence on any fetch attempt.
+  const buildMockSource = () => {
+    const mockHLSSource = new MockLiveM3U8Generator();
+    const config: ISetMultiVariantInput = {
+      videoTracks: vTracks,
+      audioTracks: [aTracks[0]], // single audio variant (aac/en)
+      subtitleTracks: [],
+    };
+    mockHLSSource.setMultiVariant(config);
+    mockHLSSource.setInitPlaylistData({
+      MSEQ: 0,
+      DSEQ: 0,
+      TARGET_DUR: 10,
+      START_ON: 0,
+      END_ON: 6,
+    });
+    // Give the audio variant a constant media-sequence offset vs video so the
+    // two media types can never be forced into the same media-sequence.
+    mockHLSSource.liveStreamData["audio-aac_en"].MSEQ = 100;
+    mockHLSSource.liveStreamData["audio-aac_en"].START_ON = 100;
+    mockHLSSource.liveStreamData["audio-aac_en"].END_ON = 106;
+
+    nock(mockBaseUri)
+      .persist()
+      .get("/live/master.m3u8")
+      .reply(200, mockHLSSource.getMultiVariant())
+      .get("/live/level_0.m3u8")
+      .reply(200, () => {
+        const m3u8 = mockHLSSource.getMediaPlaylistM3U8(EnumStreamType.LIVE, "video-500500");
+        mockHLSSource.shiftSegments("video-500500", 1);
+        mockHLSSource.pushSegments("video-500500", 1);
+        return m3u8;
+      })
+      .get("/live/level_1.m3u8")
+      .reply(200, () => {
+        const m3u8 = mockHLSSource.getMediaPlaylistM3U8(EnumStreamType.LIVE, "video-700700");
+        mockHLSSource.shiftSegments("video-700700", 1);
+        mockHLSSource.pushSegments("video-700700", 1);
+        return m3u8;
+      })
+      .get("/live/audio-aac_en.m3u8")
+      .reply(200, () => {
+        const m3u8 = mockHLSSource.getMediaPlaylistM3U8(EnumStreamType.LIVE, "audio-aac_en");
+        mockHLSSource.shiftSegments("audio-aac_en", 1);
+        mockHLSSource.pushSegments("audio-aac_en", 1);
+        return m3u8;
+      });
+    return mockHLSSource;
+  };
+
+  afterEach(() => {
+    nock.cleanAll();
+  });
+
+  it("should NOT collect manifests with the flag at its default (forceMediaSequenceSync=true)", async () => {
+    buildMockSource();
+    const recorder: any = new HLSRecorder(mockLiveUri, {
+      recordDuration: 120,
+      windowSize: -1,
+      vod: true,
+    });
+    // Default must preserve today's behavior.
+    expect(recorder.forceMediaSequenceSync).toBe(true);
+
+    spyOn(recorder, "_timer").and.callFake(() => Promise.resolve());
+
+    const parserData = await recorder._fetchAndParseMasterManifest(mockLiveUri);
+    recorder.livePlaylistUris = parserData.playlistURIs;
+
+    await recorder._fetchAllPlaylistManifest();
+
+    // Cross-media-type sync never satisfied -> nothing collected.
+    expect(Object.keys(recorder.mediaManifests).length).toBe(0);
+    expect(Object.keys(recorder.audioManifests).length).toBe(0);
+  });
+
+  it("should collect manifests per media type independently when forceMediaSequenceSync=false", async () => {
+    buildMockSource();
+    const recorder: any = new HLSRecorder(mockLiveUri, {
+      recordDuration: 120,
+      windowSize: -1,
+      vod: true,
+      forceMediaSequenceSync: false,
+    });
+    expect(recorder.forceMediaSequenceSync).toBe(false);
+
+    spyOn(recorder, "_timer").and.callFake(() => Promise.resolve());
+
+    const parserData = await recorder._fetchAndParseMasterManifest(mockLiveUri);
+    recorder.livePlaylistUris = parserData.playlistURIs;
+
+    await recorder._fetchAllPlaylistManifest();
+
+    // Each media type is internally consistent -> collected despite video/audio
+    // being on different media-sequences.
+    const videoBandwidths = Object.keys(recorder.mediaManifests);
+    expect(videoBandwidths.length).toBe(2);
+    expect(Object.keys(recorder.audioManifests)).toContain("aac");
+    expect(Object.keys(recorder.audioManifests["aac"])).toContain("en");
+    videoBandwidths.forEach((bw) => {
+      expect(typeof recorder.mediaManifests[bw]).toBe("string");
+    });
+  });
+});

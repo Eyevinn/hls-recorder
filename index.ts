@@ -27,6 +27,7 @@ export interface IRecorderOptions {
   windowSize?: number; // sliding window size
   vod?: boolean; // end event by adding a endlist tag
   vodRealTime?: boolean; // If source is VOD add to recorder manifest in realTime.
+  forceMediaSequenceSync?: boolean; // if true (default), every variant across all media types must share the same media-sequence before collecting; if false, each media type (video/audio/subtitle) is synced independently.
 }
 
 export type Segment = {
@@ -149,6 +150,7 @@ export class HLSRecorder extends EventEmitter {
   targetRecordDuration: number;
   currentRecordDuration: number;
   addEndTag: boolean;
+  forceMediaSequenceSync: boolean;
   segments: ISegments;
   subtitleManifests: IAudioManifestList;
   audioManifests: IAudioManifestList;
@@ -186,6 +188,8 @@ export class HLSRecorder extends EventEmitter {
     this.targetWindowSize = opts.windowSize ? opts.windowSize : -1;
     this.targetRecordDuration = opts.recordDuration ? opts.recordDuration : -1;
     this.addEndTag = opts.vod ? opts.vod : false;
+    this.forceMediaSequenceSync =
+      opts.forceMediaSequenceSync !== undefined ? opts.forceMediaSequenceSync : true;
     if (typeof source === "string") {
       if (source.match(/.m3u8/)) {
         this.liveMasterUri = source;
@@ -1370,10 +1374,36 @@ export class HLSRecorder extends EventEmitter {
         return item.value.mediaSequence;
       });
       // Handle if mediaSeqCounts are NOT synced up!
-      if (
-        this.sourcePlaylistType !== PlaylistType.EVENT &&
-        !allMediaSeqCounts.every((val, i, arr) => val === arr[0])
-      ) {
+      // resultsList is ordered: video variants first, then audio, then subtitle
+      // (matching the order the fetch promises were pushed above).
+      const videoCount = Object.keys(videoPlaylists).length;
+      const audioCount = Object.keys(audioPlaylists).reduce(
+        (sum, group) => sum + Object.keys(audioPlaylists[group]).length,
+        0
+      );
+      const subtitleCount = Object.keys(subtitlePlaylists).reduce(
+        (sum, group) => sum + Object.keys(subtitlePlaylists[group]).length,
+        0
+      );
+      const isSynced = (counts: number[]) => counts.every((val, i, arr) => val === arr[0]);
+      let inSync: boolean;
+      if (this.forceMediaSequenceSync) {
+        // Default behavior: every variant across ALL media types must share one media-sequence.
+        inSync = isSynced(allMediaSeqCounts);
+      } else {
+        // Sync each media type independently: all video variants must agree, all audio
+        // variants must agree, all subtitle variants must agree, but the three media
+        // types need NOT agree with each other.
+        const videoSeqCounts = allMediaSeqCounts.slice(0, videoCount);
+        const audioSeqCounts = allMediaSeqCounts.slice(videoCount, videoCount + audioCount);
+        const subtitleSeqCounts = allMediaSeqCounts.slice(
+          videoCount + audioCount,
+          videoCount + audioCount + subtitleCount
+        );
+        inSync =
+          isSynced(videoSeqCounts) && isSynced(audioSeqCounts) && isSynced(subtitleSeqCounts);
+      }
+      if (this.sourcePlaylistType !== PlaylistType.EVENT && !inSync) {
         debug(`Live Mseq counts=[${allMediaSeqCounts}]`);
         FETCH_ATTEMPTS--;
         debug(`ALERT! Live Source Data NOT in sync! Will try again after 1500ms`);
