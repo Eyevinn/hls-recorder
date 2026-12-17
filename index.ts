@@ -140,6 +140,19 @@ export interface IMseqIncrementEventPayload {
 
 const FAIL_TIMEOUT: number = 3000;
 const DEFAULT_MAX_WINDOW_SIZE: number = 5 * 60;
+
+interface ISharedRestifyServer {
+  server: any;
+  listeningPorts: Set<number>;
+}
+
+// Module-level singleton: every HLSRecorder instance in the same process shares ONE
+// restify server. It is created lazily (with its query-parser plugin) by the first
+// setRestifyServer() caller; later callers reuse it. `listeningPorts` records which
+// ports the shared server has already been bound to so listen(port) binds at most once
+// per port. Reference-counted teardown of this holder is intentionally out of scope here
+// (tracked in #66).
+let sharedRestifyServer: ISharedRestifyServer | null = null;
 /*
          ___
        [|   |=|{)__
@@ -254,10 +267,28 @@ export class HLSRecorder extends EventEmitter {
 
   setRestifyServer(restify: any) {
     // Setup Server [!]
-    this.server = restify.createServer();
-    this.server.use(restify.plugins.queryParser());
-    this.serverStartTime = Date.now();
+    // Lazily create a single shared restify server for the whole process. The first
+    // caller creates the server (and its query-parser plugin) and registers the routes;
+    // subsequent callers reuse the existing singleton instead of spinning up their own.
+    if (!sharedRestifyServer) {
+      const server = restify.createServer();
+      server.use(restify.plugins.queryParser());
+      sharedRestifyServer = {
+        server,
+        listeningPorts: new Set<number>(),
+      };
+      this.server = server;
+      this.serverStartTime = Date.now();
+      // NOTE: routes close over this first instance. Per-instance request routing across
+      // multiple recorders sharing the server is handled separately (#65).
+      this._setupRoutes();
+    } else {
+      this.server = sharedRestifyServer.server;
+      this.serverStartTime = Date.now();
+    }
+  }
 
+  private _setupRoutes() {
     const handleMasterRoute = async (req: any, res: any, next: any) => {
       debug(req.params);
       let m;
@@ -306,9 +337,14 @@ export class HLSRecorder extends EventEmitter {
   }
 
   listen(port: number) {
-    this.server.listen(port, () => {
-      debug(`${this.server.name} listening at ${this.server.url}`);
-    });
+    // Bind the shared server at most once per port. If some instance has already started
+    // listening on this port, later calls are no-ops that still mark this instance served.
+    if (sharedRestifyServer && !sharedRestifyServer.listeningPorts.has(port)) {
+      sharedRestifyServer.listeningPorts.add(port);
+      this.server.listen(port, () => {
+        debug(`${this.server.name} listening at ${this.server.url}`);
+      });
+    }
     this.serverStarted = true;
   }
 
