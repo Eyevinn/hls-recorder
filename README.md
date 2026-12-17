@@ -91,6 +91,68 @@ recorder.listen(8001); // Have server listening on port 8001
 
 // View Recorder Stream Playback at: "http://localhost:8001/live/master.m3u8"
 ```
+## Recorder options
+
+The second argument to `HLSRecorder` is an options object:
+
+| Option | Type | Description |
+|--------|------|-------------|
+| `recordDuration` | `number` | How long in seconds before ending the event stream (`-1` for infinite). |
+| `windowSize` | `number` | Sliding window size in seconds (`-1` for infinite). |
+| `vod` | `boolean` | End the recording by appending an `EXT-X-ENDLIST` tag (creating a VOD). |
+| `vodRealTime` | `boolean` | If the source is a VOD, add to the recorder manifest in real time. |
+| `forceMediaSequenceSync` | `boolean` | If `true` (default), every variant across all media types must share the same media-sequence before collecting; if `false`, each media type is synced independently. |
+| `variantFilter` | `IVariantFilter` | Optionally restrict which **video** profiles are fetched and advertised, by bandwidth and/or resolution. When unset, all variants are kept. |
+
+### `variantFilter` (video profile filtering)
+
+Limits which video profiles the recorder pulls from the source master manifest.
+Filtered-out profiles are neither fetched nor advertised in the regenerated
+master manifest. A profile is kept only if it satisfies **every** constraint you
+provide (bandwidth AND resolution). When `variantFilter` is omitted, behaviour is
+unchanged and all variants are kept. If a filter would drop every video variant,
+a warning is emitted on the `hls-recorder` debug channel and the existing error
+behaviour is left intact.
+
+```typescript
+interface IVariantFilter {
+  bandwidth?: {
+    min?: number;        // minimum bandwidth in bps (inclusive)
+    max?: number;        // maximum bandwidth in bps (inclusive)
+    allowList?: number[]; // explicit allow-list of BANDWIDTH values
+  };
+  resolution?: {
+    minHeight?: number;  // minimum resolution height in px (inclusive)
+    maxHeight?: number;  // maximum resolution height in px (inclusive)
+    allowList?: string[]; // explicit allow-list of "WxH" strings, e.g. "1280x720"
+  };
+}
+```
+
+Example — keep only profiles between 800 kbps and 3 Mbps with a height of at most 720p:
+
+```javascript
+const opts = {
+  recordDuration: 4000,
+  vod: true,
+  variantFilter: {
+    bandwidth: { min: 800000, max: 3000000 },
+    resolution: { maxHeight: 720 }
+  }
+};
+const recorder = new HLSRecorder(source, opts);
+```
+
+Example — keep only an explicit set of resolutions:
+
+```javascript
+const opts = {
+  variantFilter: {
+    resolution: { allowList: ["1280x720", "1920x1080"] }
+  }
+};
+```
+
 ## Stopping
 To stop the recorder use:
 ```javascript

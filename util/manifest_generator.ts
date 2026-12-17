@@ -2,6 +2,7 @@ import { IRecData } from "./handlers";
 import packageJson from "../package.json";
 import { Segment } from "..";
 import { PlaylistType } from "..";
+import { IVariantFilter, videoStreamItemMatchesFilter } from "./variant_filter";
 const debug = require("debug")("hls-recorder");
 
 // Helper functions
@@ -298,7 +299,10 @@ export async function GenerateSubtitleM3U8(
 }
 
 // For Master
-export async function GenerateMasterM3U8(m3u: any): Promise<string | null> {
+export async function GenerateMasterM3U8(
+  m3u: any,
+  variantFilter?: IVariantFilter
+): Promise<string | null> {
   debug(
     `[m3u8generator]: Started Generating the Master Manifest...[${m3u.items.StreamItem.length}]`
   );
@@ -310,8 +314,15 @@ export async function GenerateMasterM3U8(m3u: any): Promise<string | null> {
   }
   m3u8 += m3u8Header();
   m3u8 += `\n## Media Tracks \n`;
+  let retainedStreamItems = 0;
   for (let i = 0; i < m3u.items.StreamItem.length; i++) {
     const streamItem = m3u.items.StreamItem[i];
+    // Only advertise profiles that pass the same variantFilter used during
+    // collection, so the regenerated master omits filtered-out variants.
+    if (!videoStreamItemMatchesFilter(streamItem, variantFilter)) {
+      continue;
+    }
+    retainedStreamItems++;
     let bw = null;
     let resolution = null;
     let codecs = null;
@@ -354,6 +365,11 @@ export async function GenerateMasterM3U8(m3u: any): Promise<string | null> {
     }
     m3u8 += "\n";
     m3u8 += `master${bw}.m3u8\n`; // new playlist url
+  }
+  if (variantFilter && m3u.items.StreamItem.length > 0 && retainedStreamItems === 0) {
+    debug(
+      `[m3u8generator]: (WARNING) variantFilter removed all ${m3u.items.StreamItem.length} video variant(s); regenerated master advertises no video profiles`
+    );
   }
 
   // Add Media Items
