@@ -13,6 +13,7 @@ import {
   GenerateSubtitleM3U8,
   GenerateMasterM3U8,
 } from "./util/manifest_generator";
+import { IVariantFilter, videoStreamItemMatchesFilter } from "./util/variant_filter";
 
 import {
   _handleMasterManifest,
@@ -28,7 +29,10 @@ export interface IRecorderOptions {
   vod?: boolean; // end event by adding a endlist tag
   vodRealTime?: boolean; // If source is VOD add to recorder manifest in realTime.
   forceMediaSequenceSync?: boolean; // if true (default), every variant across all media types must share the same media-sequence before collecting; if false, each media type (video/audio/subtitle) is synced independently.
+  variantFilter?: IVariantFilter; // optionally restrict which VIDEO profiles are fetched and advertised (by bandwidth and/or resolution). When unset, all variants are kept.
 }
+
+export { IVariantFilter, IBandwidthFilter, IResolutionFilter } from "./util/variant_filter";
 
 export type Segment = {
   index: number | null;
@@ -151,6 +155,7 @@ export class HLSRecorder extends EventEmitter {
   currentRecordDuration: number;
   addEndTag: boolean;
   forceMediaSequenceSync: boolean;
+  variantFilter?: IVariantFilter;
   segments: ISegments;
   subtitleManifests: IAudioManifestList;
   audioManifests: IAudioManifestList;
@@ -190,6 +195,7 @@ export class HLSRecorder extends EventEmitter {
     this.addEndTag = opts.vod ? opts.vod : false;
     this.forceMediaSequenceSync =
       opts.forceMediaSequenceSync !== undefined ? opts.forceMediaSequenceSync : true;
+    this.variantFilter = opts.variantFilter;
     if (typeof source === "string") {
       if (source.match(/.m3u8/)) {
         this.liveMasterUri = source;
@@ -578,7 +584,7 @@ export class HLSRecorder extends EventEmitter {
         if (parserData.masterM3U === -1) {
           this.masterManifest = "";
         } else {
-          this.masterManifest = await GenerateMasterM3U8(parserData.masterM3U);
+          this.masterManifest = await GenerateMasterM3U8(parserData.masterM3U, this.variantFilter);
         }
       }
       await this._fetchAllPlaylistManifest();
@@ -1222,12 +1228,35 @@ export class HLSRecorder extends EventEmitter {
           baseUrl = m[1] + "/";
         }
         // Get all Profile manifest URIs in the Live Master Manifest
+        // Apply the optional variantFilter so filtered-out video profiles are
+        // never fetched. When no filter is set, every variant is kept.
         for (let i = 0; i < m3u.items.StreamItem.length; i++) {
           const streamItem = m3u.items.StreamItem[i];
+          if (!videoStreamItemMatchesFilter(streamItem, this.variantFilter)) {
+            debug(
+              `variantFilter: skipping video profile bw=[${streamItem.get(
+                "bandwidth"
+              )}] res=[${
+                streamItem.get("resolution")
+                  ? streamItem.get("resolution").join("x")
+                  : "n/a"
+              }]`
+            );
+            continue;
+          }
           const streamItemBW = streamItem.get("bandwidth");
           const mediaManifestUri = url.resolve(baseUrl, streamItem.get("uri"));
           playlistURIs["video"][streamItemBW] = "";
           playlistURIs["video"][streamItemBW] = mediaManifestUri;
+        }
+        if (
+          this.variantFilter &&
+          m3u.items.StreamItem.length > 0 &&
+          Object.keys(playlistURIs["video"]).length === 0
+        ) {
+          debug(
+            `(WARNING) variantFilter removed all ${m3u.items.StreamItem.length} video variant(s); no video profiles will be fetched`
+          );
         }
 
         /*******************************************************************************************
