@@ -2,7 +2,11 @@ import { IRecData } from "./handlers";
 import packageJson from "../package.json";
 import { Segment } from "..";
 import { PlaylistType } from "..";
-import { IVariantFilter, videoStreamItemMatchesFilter } from "./variant_filter";
+import {
+  IVariantFilter,
+  videoStreamItemMatchesFilter,
+  mediaItemMatchesFilter,
+} from "./variant_filter";
 const debug = require("debug")("hls-recorder");
 
 // Helper functions
@@ -335,6 +339,31 @@ export async function GenerateMasterM3U8(
   }
   m3u8 += m3u8Header();
   m3u8 += `\n## Media Tracks \n`;
+
+  // Resolve which AUDIO/SUBTITLE tracks survive the (optional) media filters up
+  // front so the video stream-inf loop can keep its AUDIO/SUBTITLES group
+  // references consistent with the tracks actually advertised below.
+  const audioItems = m3u.items.MediaItem.filter((item: any) => {
+    return (
+      item.attributes.attributes.type === "AUDIO" &&
+      mediaItemMatchesFilter(item, variantFilter?.audio)
+    );
+  });
+  const subtitleItems = m3u.items.MediaItem.filter((item: any) => {
+    return (
+      item.attributes.attributes.type === "SUBTITLES" &&
+      mediaItemMatchesFilter(item, variantFilter?.subtitle)
+    );
+  });
+  // Group-ids still present after filtering; only consulted (to strip dangling
+  // stream-inf references) when a filter for that media type was supplied.
+  const survivingAudioGroups = new Set<string>(
+    audioItems.map((item: any) => item.get("group-id"))
+  );
+  const survivingSubtitleGroups = new Set<string>(
+    subtitleItems.map((item: any) => item.get("group-id"))
+  );
+
   let retainedStreamItems = 0;
   for (let i = 0; i < m3u.items.StreamItem.length; i++) {
     const streamItem = m3u.items.StreamItem[i];
@@ -364,9 +393,19 @@ export async function GenerateMasterM3U8(
     }
     if (streamItem.attributes.attributes["audio"]) {
       audio = streamItem.attributes.attributes["audio"];
+      // Drop the AUDIO reference if an audio filter removed its whole group, so
+      // the stream-inf never points at a group with no advertised tracks.
+      if (variantFilter?.audio && !survivingAudioGroups.has(audio)) {
+        audio = null;
+      }
     }
     if (streamItem.attributes.attributes["subtitles"]) {
       subs = streamItem.attributes.attributes["subtitles"];
+      // Drop the SUBTITLES reference if a subtitle filter removed its whole
+      // group, keeping the stream-inf consistent with advertised tracks.
+      if (variantFilter?.subtitle && !survivingSubtitleGroups.has(subs)) {
+        subs = null;
+      }
     }
     m3u8 += `#EXT-X-STREAM-INF:BANDWIDTH=${bw}`;
     if (resolution) {
@@ -393,14 +432,8 @@ export async function GenerateMasterM3U8(
     );
   }
 
-  // Add Media Items
-  let audioItems = m3u.items.MediaItem.filter((item: any) => {
-    return item.attributes.attributes.type === "AUDIO";
-  });
-  let subtitleItems = m3u.items.MediaItem.filter((item: any) => {
-    return item.attributes.attributes.type === "SUBTITLES";
-  });
-
+  // Add Media Items (audioItems/subtitleItems were resolved above so the
+  // stream-inf loop and this emission share one filtered view).
   if (audioItems.length > 0) {
     m3u8 += `\n## Audio Tracks \n`;
   }

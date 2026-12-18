@@ -251,7 +251,7 @@ export class MockLiveM3U8Generator {
         variantStr += `,AUDIO="${vt.audio}"`;
       }
       if (vt.subtitle) {
-        variantStr += `,SUBTITLE="${vt.subtitle}"`;
+        variantStr += `,SUBTITLES="${vt.subtitle}"`;
       }
       // Add Variant URI
       variantStr += `\nlevel_${i}.m3u8`;

@@ -13,7 +13,11 @@ import {
   GenerateSubtitleM3U8,
   GenerateMasterM3U8,
 } from "./util/manifest_generator";
-import { IVariantFilter, videoStreamItemMatchesFilter } from "./util/variant_filter";
+import {
+  IVariantFilter,
+  videoStreamItemMatchesFilter,
+  mediaItemMatchesFilter,
+} from "./util/variant_filter";
 
 import {
   _handleMasterManifest,
@@ -29,10 +33,15 @@ export interface IRecorderOptions {
   vod?: boolean; // end event by adding a endlist tag
   vodRealTime?: boolean; // If source is VOD add to recorder manifest in realTime.
   forceMediaSequenceSync?: boolean; // if true (default), every variant across all media types must share the same media-sequence before collecting; if false, each media type (video/audio/subtitle) is synced independently.
-  variantFilter?: IVariantFilter; // optionally restrict which VIDEO profiles are fetched and advertised (by bandwidth and/or resolution). When unset, all variants are kept.
+  variantFilter?: IVariantFilter; // optionally restrict which VIDEO profiles (by bandwidth and/or resolution) and AUDIO/SUBTITLE tracks (by group-id and/or language) are fetched and advertised. When unset, all variants are kept.
 }
 
-export { IVariantFilter, IBandwidthFilter, IResolutionFilter } from "./util/variant_filter";
+export {
+  IVariantFilter,
+  IBandwidthFilter,
+  IResolutionFilter,
+  IMediaTrackFilter,
+} from "./util/variant_filter";
 
 export type Segment = {
   index: number | null;
@@ -1324,6 +1333,16 @@ export class HLSRecorder extends EventEmitter {
         let countAudio = 0;
         for (let i = 0; i < audioMediaItems.length; i++) {
           const mediaItem = audioMediaItems[i];
+          // Apply the optional audio variantFilter so filtered-out tracks are
+          // never fetched. When no filter is set, every track is kept.
+          if (!mediaItemMatchesFilter(mediaItem, this.variantFilter?.audio)) {
+            debug(
+              `variantFilter: skipping audio track group-id=[${mediaItem.get(
+                "group-id"
+              )}] language=[${mediaItem.get("language")}]`
+            );
+            continue;
+          }
           let group = mediaItem.attributes.attributes["group-id"];
           let lang = mediaItem.attributes.attributes["language"];
           if (!playlistURIs["audio"][group]) {
@@ -1343,6 +1362,16 @@ export class HLSRecorder extends EventEmitter {
         let countSubs = 0;
         for (let i = 0; i < subtitleMediaItems.length; i++) {
           const mediaItem = subtitleMediaItems[i];
+          // Apply the optional subtitle variantFilter so filtered-out tracks
+          // are never fetched. When no filter is set, every track is kept.
+          if (!mediaItemMatchesFilter(mediaItem, this.variantFilter?.subtitle)) {
+            debug(
+              `variantFilter: skipping subtitle track group-id=[${mediaItem.get(
+                "group-id"
+              )}] language=[${mediaItem.get("language")}]`
+            );
+            continue;
+          }
           let group = mediaItem.attributes.attributes["group-id"];
           let lang = mediaItem.attributes.attributes["language"];
           if (!playlistURIs["subtitle"][group]) {
