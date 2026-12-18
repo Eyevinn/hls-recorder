@@ -46,6 +46,7 @@ export interface ISetInitPlaylistDataInput {
   TARGET_DUR: number; // duration for each segment in playlist
   START_ON: number; // top segment in playlist has this index value
   END_ON: number; // last segment in playlist has this index value
+  EXTRA_PLAYLIST_TAGS?: string[]; // extra playlist-level tag lines to emit in the header verbatim
 }
 /*
 Mock Live HLS M3U8 Maker
@@ -152,6 +153,12 @@ export class MockLiveM3U8Generator {
     manifest += `\n#EXT-X-TARGETDURATION:${data.TARGET_DUR}`;
     manifest += `\n#EXT-X-DISCONTINUITY-SEQUENCE:${data.DSEQ}`;
     manifest += `\n#EXT-X-MEDIA-SEQUENCE:${data.MSEQ}`;
+
+    if (data.EXTRA_PLAYLIST_TAGS) {
+      data.EXTRA_PLAYLIST_TAGS.forEach((tag) => {
+        manifest += `\n${tag}`;
+      });
+    }
 
     if (opts && opts.mapString) {
       manifest += `\n${opts.mapString}`;

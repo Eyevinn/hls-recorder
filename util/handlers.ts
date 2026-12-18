@@ -11,6 +11,8 @@ export interface IRecData {
   playlistType?: number;
   version?: number;
   independentSegments?: boolean;
+  // Unrecognized playlist-level tags from the source, kept verbatim under their raw tag name.
+  unrecognizedTags?: { [tag: string]: any };
 }
 
 export async function _handleMasterManifest(req: any, res: any, next: any, masterM3u: string) {

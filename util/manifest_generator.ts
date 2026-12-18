@@ -13,6 +13,24 @@ const m3u8Header = () => {
   return m3u8;
 };
 
+// Re-emit playlist-level tags that the source carried but @eyevinn/m3u8 did not recognize.
+// The value is written back verbatim (never parsed). A tag without a value (boolean-style) is
+// emitted as just the tag, mirroring how the parser round-trips such properties.
+const _unrecognizedPlaylistTags = (tags?: { [tag: string]: any }): string => {
+  let m3u8 = "";
+  if (tags) {
+    Object.keys(tags).forEach((tag) => {
+      const value = tags[tag];
+      if (value === undefined || value === null) {
+        m3u8 += `#${tag}\n`;
+      } else {
+        m3u8 += `#${tag}:${value}\n`;
+      }
+    });
+  }
+  return m3u8;
+};
+
 const _daterangeAttribute = (key: string, attr: number): string => {
   if (key === "planned-duration" || key === "duration") {
     return key.toUpperCase() + "=" + `${attr.toFixed(3)}`;
@@ -152,6 +170,7 @@ export async function GenerateMediaM3U8(BW: number, OPTIONS: IRecData): Promise<
   if (OPTIONS.independentSegments) {
     m3u8 += "#EXT-X-INDEPENDENT-SEGMENTS\n";
   }
+  m3u8 += _unrecognizedPlaylistTags(OPTIONS.unrecognizedTags);
   m3u8 += "#EXT-X-TARGETDURATION:" + OPTIONS.targetDuration + "\n";
   m3u8 += "#EXT-X-MEDIA-SEQUENCE:" + OPTIONS.mseq + "\n";
   if (OPTIONS.dseq !== undefined) {
@@ -217,6 +236,7 @@ export async function GenerateAudioM3U8(
   if (OPTIONS.independentSegments) {
     m3u8 += "#EXT-X-INDEPENDENT-SEGMENTS\n";
   }
+  m3u8 += _unrecognizedPlaylistTags(OPTIONS.unrecognizedTags);
   m3u8 += "#EXT-X-TARGETDURATION:" + OPTIONS.targetDuration + "\n";
   m3u8 += "#EXT-X-MEDIA-SEQUENCE:" + OPTIONS.mseq + "\n";
   if (OPTIONS.dseq !== undefined) {
@@ -283,6 +303,7 @@ export async function GenerateSubtitleM3U8(
   if (OPTIONS.independentSegments) {
     m3u8 += "#EXT-X-INDEPENDENT-SEGMENTS\n";
   }
+  m3u8 += _unrecognizedPlaylistTags(OPTIONS.unrecognizedTags);
   m3u8 += "#EXT-X-TARGETDURATION:" + OPTIONS.targetDuration + "\n";
   m3u8 += "#EXT-X-MEDIA-SEQUENCE:" + OPTIONS.mseq + "\n";
   if (OPTIONS.dseq !== undefined) {
