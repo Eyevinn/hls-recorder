@@ -117,7 +117,25 @@ interface m3u {
 interface IAdditionalPlaylistInfo {
   independentSegments?: boolean;
   version?: number;
+  // Playlist-level tags that @eyevinn/m3u8 did not recognize (kept verbatim under their raw
+  // tag name, e.g. "EXT-X-FUTURE-TAG") so they can be re-emitted and survive a record cycle.
+  unrecognizedTags?: { [tag: string]: any };
 }
+
+// Playlist-level property keys that @eyevinn/m3u8 recognizes (see its propertyMap). Recognized
+// tags are remapped to these friendly keys in m3u.properties; anything else is stored verbatim
+// under its raw tag name and is therefore an "unrecognized" playlist-level tag. Listing the
+// recognized keys here lets us pass unknown tags through WITHOUT touching any handled tag.
+const RECOGNIZED_PLAYLIST_PROPERTY_KEYS: Set<string> = new Set([
+  "allowCache",
+  "iframesOnly",
+  "mediaSequence",
+  "discontinuitySequence",
+  "playlistType",
+  "targetDuration",
+  "version",
+  "independentSegments",
+]);
 const enum PlayheadState {
   IDLE = 0,
   RUNNING = 1,
@@ -1498,12 +1516,35 @@ export class HLSRecorder extends EventEmitter {
       ) {
         this.additionalSourcePlaylistInfo["independentSegments"] = valueList[0].independentSegments;
       }
+      if (
+        valueList.length > 0 &&
+        valueList[0].unrecognizedTags &&
+        Object.keys(valueList[0].unrecognizedTags).length > 0 &&
+        !this.additionalSourcePlaylistInfo["unrecognizedTags"]
+      ) {
+        this.additionalSourcePlaylistInfo["unrecognizedTags"] = valueList[0].unrecognizedTags;
+      }
       this.mediaManifests = this._appendToMediaManifests(valueList);
       this.audioManifests = this._appendToAudioManifests(valueList);
       this.subtitleManifests = this._appendToSubtitleManifests(valueList);
 
       return;
     }
+  }
+
+  // Collect playlist-level tags that @eyevinn/m3u8 stored verbatim because it had no dedicated
+  // handler for them. Recognized tags are remapped to friendly keys (see
+  // RECOGNIZED_PLAYLIST_PROPERTY_KEYS); everything else is kept under its raw tag name so we can
+  // re-emit it unchanged. The value is preserved exactly as parsed and is NOT interpreted.
+  _extractUnrecognizedPlaylistTags(m3u: m3u): { [tag: string]: any } {
+    const unrecognizedTags: { [tag: string]: any } = {};
+    const properties = m3u.properties || {};
+    Object.keys(properties).forEach((key) => {
+      if (!RECOGNIZED_PLAYLIST_PROPERTY_KEYS.has(key)) {
+        unrecognizedTags[key] = properties[key];
+      }
+    });
+    return unrecognizedTags;
   }
 
   async _fetchPlaylistManifest(playlistUri: string): Promise<FetchResult> {
@@ -1552,6 +1593,7 @@ export class HLSRecorder extends EventEmitter {
             mediaSequence: m3u.get("mediaSequence"),
             independentSegments: m3u.get("independentSegments"),
             version: m3u.get("version"),
+            unrecognizedTags: this._extractUnrecognizedPlaylistTags(m3u),
           };
           resolve(result);
         } catch (exc) {

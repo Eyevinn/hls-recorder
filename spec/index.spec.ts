@@ -2110,6 +2110,78 @@ describe("HLSRecorder, when source is only a media manifest,", () => {
       expect(LAST_RETURNED_EVENT_DATA.allPlaylistSegments["video"][bw].mediaSeq).toBe(1);
     });
   });
+  it("should pass through and re-emit an unrecognized playlist-level tag, preserving it verbatim", async () => {
+    let LAST_RETURNED_EVENT_DATA: IMseqIncrementEventPayload | any;
+    const FUTURE_TAG = `#EXT-X-FUTURE-TAG:FOO=1,BAR="baz"`;
+    nock.cleanAll();
+    const _mockHLSSource = new MockLiveM3U8Generator();
+    const config: ISetMultiVariantInput = {
+      videoTracks: vTracks,
+      audioTracks: [],
+      subtitleTracks: [],
+    };
+    let _m3u8: string | null = "";
+    _mockHLSSource.setMultiVariant(config);
+    _mockHLSSource.setInitPlaylistData({
+      MSEQ: 1,
+      DSEQ: 0,
+      TARGET_DUR: 10,
+      START_ON: 0,
+      END_ON: 21,
+      VERSION: 5,
+      EXTRA_PLAYLIST_TAGS: [FUTURE_TAG],
+    });
+    _mockHLSSource.insertAt({
+      replacementString: "#EXT-X-ENDLIST",
+      targetSegmentIndex: 20,
+      stopAfter: true,
+    });
+    nock(mockBaseUri)
+      .persist()
+      .get("/live/level_0.m3u8")
+      .reply(200, () => {
+        const m3u8 = _mockHLSSource.getMediaPlaylistM3U8(EnumStreamType.LIVE, "video-500500");
+        return m3u8;
+      });
+    const recorder = new HLSRecorder(mockBaseUri + "live/level_0.m3u8", {
+      recordDuration: -1,
+      windowSize: -1,
+      vod: true,
+    });
+    recorder.on("mseq-increment", async (data: IMseqIncrementEventPayload) => {
+      LAST_RETURNED_EVENT_DATA = data;
+      let level_0 = parseInt(Object.keys(data.allPlaylistSegments.video)[0]);
+      _m3u8 = await GenerateMediaM3U8(level_0, {
+        allSegments: LAST_RETURNED_EVENT_DATA.allPlaylistSegments,
+        targetDuration: recorder.recorderM3U8TargetDuration,
+        mseq: 0,
+        version: recorder.getAdditionalSourcePlaylistInfo().version,
+        unrecognizedTags: recorder.getAdditionalSourcePlaylistInfo().unrecognizedTags,
+      });
+    });
+    recorder.on("error", (err: any) => {
+      throw new Error("Something Bad Happend (>.<)" + err);
+    });
+
+    spyOn(recorder, "_timer").and.callFake(() => Promise.resolve());
+    await recorder.start();
+
+    const sourceInfo = recorder.getAdditionalSourcePlaylistInfo();
+    // The unrecognized tag was captured under its raw tag name, verbatim...
+    expect(sourceInfo.unrecognizedTags).toBeDefined();
+    expect(sourceInfo.unrecognizedTags!["EXT-X-FUTURE-TAG"]).toBe(`FOO=1,BAR="baz"`);
+    // ...and recognized/handled tags were NOT misclassified as unrecognized.
+    expect(sourceInfo.unrecognizedTags!["version"]).toBeUndefined();
+    expect(sourceInfo.unrecognizedTags!["mediaSequence"]).toBeUndefined();
+    expect(sourceInfo.unrecognizedTags!["targetDuration"]).toBeUndefined();
+
+    // ...and it is re-emitted verbatim in the regenerated manifest, exactly once.
+    expect(_m3u8?.indexOf(FUTURE_TAG)).not.toBe(-1);
+    expect(_m3u8?.split(FUTURE_TAG).length).toBe(2);
+    // Currently-supported tags are still emitted as before.
+    expect(_m3u8?.indexOf("#EXT-X-VERSION:5")).not.toBe(-1);
+    expect(_m3u8?.indexOf("#EXT-X-TARGETDURATION:")).not.toBe(-1);
+  });
 });
 
 // TODO: Test error/failing cases
