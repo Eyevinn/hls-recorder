@@ -102,17 +102,27 @@ The second argument to `HLSRecorder` is an options object:
 | `vod` | `boolean` | End the recording by appending an `EXT-X-ENDLIST` tag (creating a VOD). |
 | `vodRealTime` | `boolean` | If the source is a VOD, add to the recorder manifest in real time. |
 | `forceMediaSequenceSync` | `boolean` | If `true` (default), every variant across all media types must share the same media-sequence before collecting; if `false`, each media type is synced independently. |
-| `variantFilter` | `IVariantFilter` | Optionally restrict which **video** profiles are fetched and advertised, by bandwidth and/or resolution. When unset, all variants are kept. |
+| `variantFilter` | `IVariantFilter` | Optionally restrict which **video** profiles (by bandwidth and/or resolution) and **audio/subtitle** tracks (by group-id and/or language) are fetched and advertised. When unset, all variants are kept. |
 
-### `variantFilter` (video profile filtering)
+### `variantFilter` (video profile + audio/subtitle track filtering)
 
-Limits which video profiles the recorder pulls from the source master manifest.
-Filtered-out profiles are neither fetched nor advertised in the regenerated
-master manifest. A profile is kept only if it satisfies **every** constraint you
-provide (bandwidth AND resolution). When `variantFilter` is omitted, behaviour is
-unchanged and all variants are kept. If a filter would drop every video variant,
-a warning is emitted on the `hls-recorder` debug channel and the existing error
-behaviour is left intact.
+Limits which tracks the recorder pulls from the source master manifest.
+Filtered-out tracks are neither fetched nor advertised in the regenerated
+master manifest. A **video** profile is kept only if it satisfies **every**
+constraint you provide (bandwidth AND resolution). An **audio** or **subtitle**
+track is kept only if it satisfies its constraints (group-id AND language);
+each list is an allow-list. Video, audio and subtitle are filtered
+independently of each other. When `variantFilter` is omitted — or a given
+section is omitted — behaviour is unchanged and all tracks of that type are
+kept. If the video filter would drop every video variant, a warning is emitted
+on the `hls-recorder` debug channel and the existing error behaviour is left
+intact.
+
+If an audio or subtitle filter removes an entire group that a video
+`#EXT-X-STREAM-INF` references via its `AUDIO=` / `SUBTITLES=` attribute, that
+dangling attribute is stripped from the stream-inf so the regenerated master
+never points at a group with no advertised tracks (the video profile itself is
+still advertised).
 
 ```typescript
 interface IVariantFilter {
@@ -125,6 +135,14 @@ interface IVariantFilter {
     minHeight?: number;  // minimum resolution height in px (inclusive)
     maxHeight?: number;  // maximum resolution height in px (inclusive)
     allowList?: string[]; // explicit allow-list of "WxH" strings, e.g. "1280x720"
+  };
+  audio?: {
+    groupId?: string[];  // allow-list of AUDIO GROUP-ID values
+    language?: string[]; // allow-list of AUDIO LANGUAGE values
+  };
+  subtitle?: {
+    groupId?: string[];  // allow-list of SUBTITLES GROUP-ID values
+    language?: string[]; // allow-list of SUBTITLES LANGUAGE values
   };
 }
 ```
@@ -149,6 +167,17 @@ Example — keep only an explicit set of resolutions:
 const opts = {
   variantFilter: {
     resolution: { allowList: ["1280x720", "1920x1080"] }
+  }
+};
+```
+
+Example — keep only English and Swedish audio from the `audio-aac` group, and only English subtitles:
+
+```javascript
+const opts = {
+  variantFilter: {
+    audio: { groupId: ["audio-aac"], language: ["en", "sv"] },
+    subtitle: { language: ["en"] }
   }
 };
 ```

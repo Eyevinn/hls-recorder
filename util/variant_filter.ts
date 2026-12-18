@@ -19,17 +19,27 @@ export interface IResolutionFilter {
 }
 
 /**
- * Predicate-style config limiting which VIDEO variants the recorder fetches and
- * advertises. When unset, all variants are kept. A variant is kept only if it
- * satisfies every provided sub-filter (bandwidth AND resolution).
- *
- * Scoped to video stream items for now; audio/subtitle filtering (issue #63)
- * is expected to extend this shape with its own sub-filters while reusing the
- * matching helpers below.
+ * Restrict AUDIO or SUBTITLE media tracks by group-id and/or language. Each
+ * field is an allow-list; a track is kept only if it satisfies every provided
+ * constraint (group-id AND language). An empty/omitted field is not applied.
+ */
+export interface IMediaTrackFilter {
+  groupId?: string[]; // allow-list of GROUP-ID values; track kept only if its group-id is in the list
+  language?: string[]; // allow-list of LANGUAGE values; track kept only if its language is in the list
+}
+
+/**
+ * Predicate-style config limiting which variants the recorder fetches and
+ * advertises. When unset, all variants are kept. A video variant is kept only
+ * if it satisfies every provided sub-filter (bandwidth AND resolution); an
+ * audio/subtitle track is kept only if it satisfies its sub-filter (group-id
+ * AND language). Each media type is filtered independently of the others.
  */
 export interface IVariantFilter {
   bandwidth?: IBandwidthFilter;
   resolution?: IResolutionFilter;
+  audio?: IMediaTrackFilter;
+  subtitle?: IMediaTrackFilter;
 }
 
 function matchesBandwidthFilter(bandwidth: number | undefined, filter: IBandwidthFilter): boolean {
@@ -100,4 +110,44 @@ export function videoStreamItemMatchesFilter(streamItem: any, filter?: IVariantF
     return false;
   }
   return true;
+}
+
+function matchesMediaTrackFilter(
+  groupId: string | undefined,
+  language: string | undefined,
+  filter: IMediaTrackFilter
+): boolean {
+  if (filter.groupId && filter.groupId.length > 0) {
+    if (groupId === undefined || !filter.groupId.includes(groupId)) {
+      return false;
+    }
+  }
+  if (filter.language && filter.language.length > 0) {
+    if (language === undefined || !filter.language.includes(language)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Shared match logic for AUDIO/SUBTITLE media tracks, used by both the
+ * media-item collection loops and the master manifest regeneration so filtered
+ * tracks are neither fetched nor advertised. Reads group-id/language directly
+ * off an @eyevinn/m3u8 MediaItem.
+ *
+ * `filterSection` is the relevant sub-filter (`variantFilter.audio` or
+ * `variantFilter.subtitle`). Returns true (keep) when it is unset, preserving
+ * default behaviour.
+ */
+export function mediaItemMatchesFilter(
+  mediaItem: any,
+  filterSection?: IMediaTrackFilter
+): boolean {
+  if (!filterSection) {
+    return true;
+  }
+  const groupId: string | undefined = mediaItem.get("group-id");
+  const language: string | undefined = mediaItem.get("language");
+  return matchesMediaTrackFilter(groupId, language, filterSection);
 }
