@@ -187,7 +187,8 @@ interface ISharedRestifyServer {
 // ports the shared server has already been bound to so listen(port) binds at most once
 // per port. `recorders` maps each registered instance's channelId to the instance so the
 // shared route handlers can resolve the correct recorder per request. Reference-counted
-// teardown of this holder is intentionally out of scope here (tracked in #66).
+// teardown (#66): stop() unregisters its instance and only closes the server when it was the
+// last one registered, then resets this holder to null so the next setRestifyServer() rebuilds.
 let sharedRestifyServer: ISharedRestifyServer | null = null;
 
 // Resolve the recorder that owns a channel-scoped request (`/channels/:channelId/:file`).
@@ -373,8 +374,7 @@ export class HLSRecorder extends EventEmitter {
   }
 
   // Remove this instance from the shared server's registry so its channel stops resolving.
-  // Provided per #65; note that stop() does NOT call this - reference-counted teardown of the
-  // shared server (and deciding when unregister runs) is tracked separately in #66. The guard
+  // stop() calls this as the first step of its reference-counted teardown (#66). The guard
   // avoids evicting a different instance that has since taken over the same channelId.
   unregister() {
     if (sharedRestifyServer && sharedRestifyServer.recorders.get(this.channelId) === this) {
@@ -509,9 +509,31 @@ export class HLSRecorder extends EventEmitter {
           }
         }
         if (this.serverStarted) {
-          this.server.close();
+          // Reference-counted teardown of the shared singleton server (#66). Drop this instance
+          // from the registry first; its channel then stops resolving, but the server keeps
+          // serving any other recorders still registered on it.
+          this.unregister();
+          const onSharedServer =
+            !!sharedRestifyServer && this.server === sharedRestifyServer.server;
+          if (onSharedServer && sharedRestifyServer!.recorders.size > 0) {
+            // Other recorders are still using the shared server - leave it running for them.
+            debug(
+              `Server left running for ${
+                sharedRestifyServer!.recorders.size
+              } other recorder(s) [${new Date().toISOString()}]`
+            );
+          } else {
+            // Last recorder on the shared server (or a non-shared/legacy server that was never
+            // registered) - close it exactly as before.
+            this.server.close();
+            // Reset the module-level singleton so a subsequent setRestifyServer() cleanly builds
+            // a fresh server with its own listeningPorts/routesRegistered lifecycle.
+            if (onSharedServer) {
+              sharedRestifyServer = null;
+            }
+            debug(`Server Closed! [${new Date().toISOString()}]`);
+          }
           this.serverStarted = false;
-          debug(`Server Closed! [${new Date().toISOString()}]`);
         }
         resolve("Success");
       } catch (err) {

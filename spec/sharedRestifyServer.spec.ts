@@ -179,3 +179,78 @@ describe("HLSRecorder shared restify server (#64, #65)", () => {
     recorderC.unregister();
   });
 });
+
+describe("HLSRecorder shared restify server reference-counted stop (#66)", () => {
+  // These assertions read closeCalls off the ACTUAL shared server object captured from an
+  // instance, not off a per-test mock, so they hold regardless of whether a prior spec left
+  // the module-level singleton populated (it may be reused). The final assertions prove the
+  // singleton is reset once the last recorder stops, which also leaves state clean for any
+  // spec that runs afterwards under the randomised order.
+  const uri = "http://localhost/live/master.m3u8";
+  const PORT = 1466;
+
+  it("keeps the server up for the others and only closes it for the last recorder", async () => {
+    const restify = makeMockRestify();
+
+    const recorderA = new HLSRecorder(uri, { channelId: "ce66-a" });
+    const recorderB = new HLSRecorder(uri, { channelId: "ce66-b" });
+    recorderA.setRestifyServer(restify);
+    recorderB.setRestifyServer(restify);
+
+    // The real shared server both instances use (may be reused from a prior spec's singleton).
+    const sharedServer = (recorderA as any).server;
+    expect((recorderB as any).server).toBe(sharedServer);
+
+    recorderA.listen(PORT);
+    recorderB.listen(PORT);
+    expect((recorderA as any).serverStarted).toBe(true);
+    expect((recorderB as any).serverStarted).toBe(true);
+
+    const channelHandler = sharedServer.getHandlers["/channels/:channelId/:file"];
+    (recorderA as any).masterManifest = "MASTER-A";
+    (recorderB as any).masterManifest = "MASTER-B";
+
+    // --- Stopping one of two recorders must NOT close the shared server ---
+    const closesBefore = sharedServer.closeCalls;
+    await recorderA.stop();
+
+    expect(sharedServer.closeCalls).toBe(closesBefore); // server NOT closed
+    expect((recorderA as any).serverStarted).toBe(false); // this instance stood down
+
+    // recorderB is still being served: its channel still resolves through the live server.
+    const resB = makeMockRes();
+    await channelHandler(masterReq("ce66-b"), resB, noop);
+    expect(resB.status).toBe(200);
+    expect(resB.body).toBe("MASTER-B");
+
+    // recorderA's channel no longer resolves (it was unregistered). With recorderB the sole
+    // remaining recorder, the registry falls back to it rather than answering as recorderA.
+    const resGoneA = makeMockRes();
+    await channelHandler(masterReq("ce66-a"), resGoneA, noop);
+    expect(resGoneA.body).toBe("MASTER-B");
+
+    // --- Stopping the LAST recorder closes the shared server ---
+    await recorderB.stop();
+    expect(sharedServer.closeCalls).toBe(closesBefore + 1); // server closed exactly once more
+    expect((recorderB as any).serverStarted).toBe(false);
+
+    // --- Singleton was reset: a fresh setRestifyServer builds a brand-new server ---
+    const restify2 = makeMockRestify();
+    const recorderC = new HLSRecorder(uri, {});
+    recorderC.setRestifyServer(restify2);
+    // If the singleton had NOT been reset, the stale server would be reused and this would be 0.
+    expect(restify2.createServerCalls).toBe(1);
+    expect((recorderC as any).server).toBe(restify2.server);
+    // Routes are attached once on the fresh server (the routes-registered guard reset cleanly).
+    expect(restify2.server.getCalls.filter((p) => p === "/live/:file").length).toBe(1);
+
+    // --- Single-recorder stop() closes the server exactly as before ---
+    const closesC = restify2.server.closeCalls;
+    recorderC.listen(PORT);
+    expect((recorderC as any).serverStarted).toBe(true);
+    await recorderC.stop();
+    expect(restify2.server.closeCalls).toBe(closesC + 1);
+    expect((recorderC as any).serverStarted).toBe(false);
+    // recorderC.stop() was the last recorder, so the singleton is reset again - state left clean.
+  });
+});
