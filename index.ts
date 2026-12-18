@@ -34,6 +34,7 @@ export interface IRecorderOptions {
   vodRealTime?: boolean; // If source is VOD add to recorder manifest in realTime.
   forceMediaSequenceSync?: boolean; // if true (default), every variant across all media types must share the same media-sequence before collecting; if false, each media type (video/audio/subtitle) is synced independently.
   variantFilter?: IVariantFilter; // optionally restrict which VIDEO profiles (by bandwidth and/or resolution) and AUDIO/SUBTITLE tracks (by group-id and/or language) are fetched and advertised. When unset, all variants are kept.
+  channelId?: string; // identifies this recorder on the shared restify server. Requests to /channels/:channelId/:file are dispatched to the matching instance. Defaults to "1" when unset (backward compatible with the single-recorder setup).
 }
 
 export {
@@ -171,15 +172,56 @@ const DEFAULT_MAX_WINDOW_SIZE: number = 5 * 60;
 interface ISharedRestifyServer {
   server: any;
   listeningPorts: Set<number>;
+  // Registry of every HLSRecorder sharing this server, keyed by channelId. The route
+  // handlers (registered once, see `routesRegistered`) use it to dispatch each request to
+  // the recorder that owns the requested channel instead of closing over a single instance.
+  recorders: Map<string, HLSRecorder>;
+  // Whether the shared route handlers have already been attached. Guards against re-adding
+  // them when additional recorder instances register on the same server.
+  routesRegistered: boolean;
 }
 
 // Module-level singleton: every HLSRecorder instance in the same process shares ONE
 // restify server. It is created lazily (with its query-parser plugin) by the first
 // setRestifyServer() caller; later callers reuse it. `listeningPorts` records which
 // ports the shared server has already been bound to so listen(port) binds at most once
-// per port. Reference-counted teardown of this holder is intentionally out of scope here
-// (tracked in #66).
+// per port. `recorders` maps each registered instance's channelId to the instance so the
+// shared route handlers can resolve the correct recorder per request. Reference-counted
+// teardown of this holder is intentionally out of scope here (tracked in #66).
 let sharedRestifyServer: ISharedRestifyServer | null = null;
+
+// Resolve the recorder that owns a channel-scoped request (`/channels/:channelId/:file`).
+// Primarily keyed on the channelId from the path. As a backward-compatible fallback, when a
+// single recorder is registered it is returned regardless of the channelId in the path - the
+// channel param was effectively ignored for a lone recorder before the registry existed, so
+// the single-recorder response is preserved exactly. Returns null when the channel is unknown
+// and more than one recorder is registered (an ambiguous request the caller must reject).
+function _resolveRecorderByChannel(channelId: string): HLSRecorder | null {
+  if (!sharedRestifyServer) {
+    return null;
+  }
+  const recorders = sharedRestifyServer.recorders;
+  const direct = recorders.get(channelId);
+  if (direct) {
+    return direct;
+  }
+  if (recorders.size === 1) {
+    return recorders.values().next().value;
+  }
+  return null;
+}
+
+// Resolve the recorder for the channel-agnostic `/live/:file` route. With exactly one recorder
+// registered it returns that sole instance (preserving the original single-recorder behaviour).
+// With more than one recorder the request is ambiguous - there is no channelId to disambiguate -
+// so null is returned and the caller responds with a clear error pointing at the channel-scoped
+// route. Returns null when no recorder is registered.
+function _resolveSoleRecorder(): HLSRecorder | null {
+  if (!sharedRestifyServer || sharedRestifyServer.recorders.size !== 1) {
+    return null;
+  }
+  return sharedRestifyServer.recorders.values().next().value;
+}
 /*
          ___
        [|   |=|{)__
@@ -196,6 +238,7 @@ export class HLSRecorder extends EventEmitter {
   addEndTag: boolean;
   forceMediaSequenceSync: boolean;
   variantFilter?: IVariantFilter;
+  channelId: string;
   segments: ISegments;
   subtitleManifests: IAudioManifestList;
   audioManifests: IAudioManifestList;
@@ -236,6 +279,7 @@ export class HLSRecorder extends EventEmitter {
     this.forceMediaSequenceSync =
       opts.forceMediaSequenceSync !== undefined ? opts.forceMediaSequenceSync : true;
     this.variantFilter = opts.variantFilter;
+    this.channelId = opts.channelId ? opts.channelId : "1";
     if (typeof source === "string") {
       if (source.match(/.m3u8/)) {
         this.liveMasterUri = source;
@@ -303,43 +347,69 @@ export class HLSRecorder extends EventEmitter {
       sharedRestifyServer = {
         server,
         listeningPorts: new Set<number>(),
+        recorders: new Map<string, HLSRecorder>(),
+        routesRegistered: false,
       };
-      this.server = server;
-      this.serverStartTime = Date.now();
-      // NOTE: routes close over this first instance. Per-instance request routing across
-      // multiple recorders sharing the server is handled separately (#65).
+    }
+    this.server = sharedRestifyServer.server;
+    this.serverStartTime = Date.now();
+    // Register this instance so the shared route handlers can dispatch requests to it.
+    this.register();
+    // Attach the route handlers exactly once, no matter how many recorders register. The
+    // handlers resolve the target recorder from the registry per request (keyed on channelId)
+    // rather than closing over a single instance's state (#65).
+    if (!sharedRestifyServer.routesRegistered) {
       this._setupRoutes();
-    } else {
-      this.server = sharedRestifyServer.server;
-      this.serverStartTime = Date.now();
+      sharedRestifyServer.routesRegistered = true;
+    }
+  }
+
+  // Add this instance to the shared server's registry under its channelId. Called from
+  // setRestifyServer(); exposed so callers can re-register after a manual unregister if needed.
+  register() {
+    if (sharedRestifyServer) {
+      sharedRestifyServer.recorders.set(this.channelId, this);
+    }
+  }
+
+  // Remove this instance from the shared server's registry so its channel stops resolving.
+  // Provided per #65; note that stop() does NOT call this - reference-counted teardown of the
+  // shared server (and deciding when unregister runs) is tracked separately in #66. The guard
+  // avoids evicting a different instance that has since taken over the same channelId.
+  unregister() {
+    if (sharedRestifyServer && sharedRestifyServer.recorders.get(this.channelId) === this) {
+      sharedRestifyServer.recorders.delete(this.channelId);
     }
   }
 
   private _setupRoutes() {
-    const handleMasterRoute = async (req: any, res: any, next: any) => {
+    // The target recorder is resolved from the registry per request and passed in, so the
+    // handler always reads the state of the recorder that owns the requested channel rather
+    // than a single captured `this`.
+    const handleMasterRoute = async (recorder: HLSRecorder, req: any, res: any, next: any) => {
       debug(req.params);
       let m;
       if (req.params.file.match(/master.m3u8/)) {
-        await _handleMasterManifest(req, res, next, this.masterManifest);
+        await _handleMasterManifest(req, res, next, recorder.masterManifest);
       } else if ((m = req.params.file.match(/master(\d+).m3u8/))) {
         req.params[0] = m[1];
         let data: IRecData = {
-          mseq: this.recorderM3U8MseqCount,
-          dseq: this.recorderM3U8DseqCount,
-          targetDuration: this.recorderM3U8TargetDuration,
-          allSegments: this.segments,
-          playlistType: this.sourcePlaylistType,
+          mseq: recorder.recorderM3U8MseqCount,
+          dseq: recorder.recorderM3U8DseqCount,
+          targetDuration: recorder.recorderM3U8TargetDuration,
+          allSegments: recorder.segments,
+          playlistType: recorder.sourcePlaylistType,
         };
         await _handleMediaManifest(req, res, next, data);
       } else if ((m = req.params.file.match(/master-(\S+)track_(\S+)_(\S+).m3u8/))) {
         req.params[0] = m[2];
         req.params[1] = m[3];
         let data: IRecData = {
-          mseq: this.recorderM3U8MseqCount,
-          dseq: this.recorderM3U8DseqCount,
-          targetDuration: this.recorderM3U8TargetDuration,
-          allSegments: this.segments,
-          playlistType: this.sourcePlaylistType,
+          mseq: recorder.recorderM3U8MseqCount,
+          dseq: recorder.recorderM3U8DseqCount,
+          targetDuration: recorder.recorderM3U8TargetDuration,
+          allSegments: recorder.segments,
+          playlistType: recorder.sourcePlaylistType,
         };
         if (m[1] === "audio") {
           await _handleAudioManifest(req, res, next, data);
@@ -349,17 +419,46 @@ export class HLSRecorder extends EventEmitter {
       }
     };
 
+    // Respond when a shared-server request cannot be resolved to a single recorder.
+    const sendUnresolved = (res: any, status: number, message: string, next: any) => {
+      res.sendRaw(status, Buffer.from(message, "utf8"), {
+        "Content-Type": "text/plain;charset=UTF-8",
+        "Access-Control-Allow-Origin": "*",
+      });
+      next();
+    };
+
     this.server.get("/", (req: any, res: any, next: any) => {
       debug("req.url=" + req.url);
       res.send(200);
       next();
     });
     this.server.get("/live/:file", async (req: any, res: any, next: any) => {
-      await handleMasterRoute(req, res, next);
+      // Channel-agnostic route: resolves to the sole registered recorder. With more than one
+      // recorder sharing the server the request is ambiguous, so respond 400 and point the
+      // caller at the channel-scoped route.
+      const recorder = _resolveSoleRecorder();
+      if (!recorder) {
+        await sendUnresolved(
+          res,
+          400,
+          "Ambiguous request: multiple recorders share this server. Use /channels/:channelId/:file",
+          next
+        );
+        return;
+      }
+      await handleMasterRoute(recorder, req, res, next);
     });
     this.server.get("/channels/:channelId/:file", async (req: any, res: any, next: any) => {
       req.query["channel"] = req.params.channelId;
-      await handleMasterRoute(req, res, next);
+      // Channel-scoped route: dispatch to the recorder registered under this channelId (with a
+      // single-recorder fallback, see _resolveRecorderByChannel).
+      const recorder = _resolveRecorderByChannel(req.params.channelId);
+      if (!recorder) {
+        await sendUnresolved(res, 404, `No recorder registered for channel ${req.params.channelId}`, next);
+        return;
+      }
+      await handleMasterRoute(recorder, req, res, next);
     });
   }
 

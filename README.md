@@ -103,6 +103,7 @@ The second argument to `HLSRecorder` is an options object:
 | `vodRealTime` | `boolean` | If the source is a VOD, add to the recorder manifest in real time. |
 | `forceMediaSequenceSync` | `boolean` | If `true` (default), every variant across all media types must share the same media-sequence before collecting; if `false`, each media type is synced independently. |
 | `variantFilter` | `IVariantFilter` | Optionally restrict which **video** profiles (by bandwidth and/or resolution) and **audio/subtitle** tracks (by group-id and/or language) are fetched and advertised. When unset, all variants are kept. |
+| `channelId` | `string` | Identifies this recorder on the shared restify server. Requests to `/channels/:channelId/:file` are dispatched to the matching instance. Defaults to `"1"`. See _Sharing one server across recorders_ below. |
 
 ### `variantFilter` (video profile + audio/subtitle track filtering)
 
@@ -180,6 +181,31 @@ const opts = {
     subtitle: { language: ["en"] }
   }
 };
+```
+
+## Sharing one server across recorders
+
+All `HLSRecorder` instances in the same process share a single restify server (created lazily by
+the first `setRestifyServer()` call). The playback routes are attached once on that shared server
+and dispatch each request to the recorder that owns the requested channel:
+
+- `GET /channels/:channelId/:file` — served by the recorder registered under the matching
+  `channelId` option. As a backward-compatible fallback, when only one recorder is registered it
+  answers regardless of the `channelId` in the path (preserving the single-recorder behaviour). If
+  the channel is unknown and more than one recorder is registered, the server responds `404`.
+- `GET /live/:file` — channel-agnostic, so it only resolves when exactly one recorder is
+  registered. When multiple recorders share the server the request is ambiguous and the server
+  responds `400`; use the channel-scoped `/channels/:channelId/:file` route instead.
+
+Give each recorder a distinct `channelId` when running more than one in the same process:
+
+```javascript
+const chA = new HLSRecorder(sourceA, { channelId: "a" });
+const chB = new HLSRecorder(sourceB, { channelId: "b" });
+chA.setRestifyServer(restify);
+chB.setRestifyServer(restify); // reuses the same server
+chA.listen(8001);
+// Playback: http://localhost:8001/channels/a/master.m3u8 and .../channels/b/master.m3u8
 ```
 
 ## Stopping
