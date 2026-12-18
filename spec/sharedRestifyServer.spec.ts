@@ -1,4 +1,4 @@
-import { HLSRecorder, IRecorderOptions } from "..";
+import { HLSRecorder } from "..";
 
 /**
  * Minimal stand-in for the `restify` module. The real restify (v8) cannot be
@@ -6,6 +6,9 @@ import { HLSRecorder, IRecorderOptions } from "..";
  * recorder creates a server and binds a port - not real HTTP behaviour. The
  * public setRestifyServer(restify) API takes the module as an argument, so a
  * stub is all that is required.
+ *
+ * `get` also records each route's handler by path so the #65 routing assertions
+ * can invoke a handler directly and observe which recorder answered.
  */
 function makeMockRestify() {
   const server = {
@@ -13,13 +16,15 @@ function makeMockRestify() {
     url: "http://localhost",
     useCalls: 0,
     getCalls: [] as string[],
+    getHandlers: {} as { [path: string]: any },
     listenCalls: [] as number[],
     closeCalls: 0,
     use() {
       this.useCalls++;
     },
-    get(path: string, _handler: any) {
+    get(path: string, handler: any) {
       this.getCalls.push(path);
+      this.getHandlers[path] = handler;
     },
     listen(port: number, cb?: () => void) {
       this.listenCalls.push(port);
@@ -42,15 +47,46 @@ function makeMockRestify() {
   };
 }
 
-describe("HLSRecorder shared restify server (#64)", () => {
-  // The singleton holder lives at module scope and is intentionally not reset
-  // between tests (reference-counted teardown is #66). All assertions therefore
-  // live in a single test so they are independent of spec execution order.
-  it("creates one server shared across instances and binds a port only once", () => {
+/**
+ * Minimal response stub capturing whatever a manifest handler sends back, so a
+ * test can read the status/body a route produced.
+ */
+function makeMockRes() {
+  return {
+    status: 0 as number,
+    body: "" as string,
+    headers: null as any,
+    sendRaw(status: number, buf: Buffer, headers: any) {
+      this.status = status;
+      this.body = buf.toString("utf8");
+      this.headers = headers;
+    },
+    send(status: number) {
+      this.status = status;
+    },
+  };
+}
+
+const noop = () => {};
+
+const masterReq = (channelId: string | null) => ({
+  params: channelId === null ? { file: "master.m3u8" } : { channelId, file: "master.m3u8" },
+  query: {} as any,
+  url: channelId === null ? "/live/master.m3u8" : `/channels/${channelId}/master.m3u8`,
+});
+
+describe("HLSRecorder shared restify server (#64, #65)", () => {
+  // The singleton holder lives at module scope and is intentionally not reset between tests
+  // (reference-counted teardown is #66). This is also the only spec in the suite that creates
+  // the shared server, so it is always the first/only creator regardless of the randomised
+  // spec order. All assertions therefore live in a single test and the recorders it registers
+  // are unregistered at the end so the shared registry is left empty.
+  it("shares one server, binds a port once, and routes requests to the owning recorder", async () => {
     const restify = makeMockRestify();
-    const opts: IRecorderOptions = {};
-    const recorderA = new HLSRecorder("http://localhost/live/master.m3u8", opts);
-    const recorderB = new HLSRecorder("http://localhost/live/master.m3u8", opts);
+
+    // --- #64: a single shared server across instances, bound to a port at most once ---
+    const recorderA = new HLSRecorder("http://localhost/live/master.m3u8", {});
+    const recorderB = new HLSRecorder("http://localhost/live/master.m3u8", {});
 
     recorderA.setRestifyServer(restify);
     recorderB.setRestifyServer(restify);
@@ -74,5 +110,72 @@ describe("HLSRecorder shared restify server (#64)", () => {
     // ...yet both instances are still marked as served.
     expect((recorderA as any).serverStarted).toBe(true);
     expect((recorderB as any).serverStarted).toBe(true);
+
+    // The route handlers are attached exactly once on the shared server, not once per instance.
+    const server = restify.server;
+    expect(server.getCalls.filter((p) => p === "/channels/:channelId/:file").length).toBe(1);
+    expect(server.getCalls.filter((p) => p === "/live/:file").length).toBe(1);
+
+    // --- #65: per-instance dispatch by channelId with no cross-talk ---
+    const recorderC = new HLSRecorder("http://localhost/live/master.m3u8", { channelId: "ce65-chanA" });
+    const recorderD = new HLSRecorder("http://localhost/live/master.m3u8", { channelId: "ce65-chanB" });
+    // Distinct per-instance state - the master manifest is returned verbatim by the handler,
+    // so it cleanly reveals which recorder answered.
+    (recorderC as any).masterManifest = "MASTER-C";
+    (recorderD as any).masterManifest = "MASTER-D";
+
+    recorderC.setRestifyServer(restify);
+    recorderD.setRestifyServer(restify);
+
+    // Still one server, still one set of route handlers (registered by recorderA above).
+    expect(restify.createServerCalls).toBe(1);
+    expect((recorderC as any).server).toBe(server);
+    expect((recorderD as any).server).toBe(server);
+
+    const channelHandler = server.getHandlers["/channels/:channelId/:file"];
+    const liveHandler = server.getHandlers["/live/:file"];
+
+    // Channel A -> recorder C; channel B -> recorder D. No cross-talk.
+    const resC = makeMockRes();
+    await channelHandler(masterReq("ce65-chanA"), resC, noop);
+    expect(resC.status).toBe(200);
+    expect(resC.body).toBe("MASTER-C");
+
+    const resD = makeMockRes();
+    await channelHandler(masterReq("ce65-chanB"), resD, noop);
+    expect(resD.status).toBe(200);
+    expect(resD.body).toBe("MASTER-D");
+
+    // With multiple recorders registered, the channel-agnostic /live route is ambiguous (400).
+    const resAmbiguous = makeMockRes();
+    await liveHandler(masterReq(null), resAmbiguous, noop);
+    expect(resAmbiguous.status).toBe(400);
+
+    // An unknown channel while multiple recorders are registered is a 404.
+    const resUnknown = makeMockRes();
+    await channelHandler(masterReq("ce65-nope"), resUnknown, noop);
+    expect(resUnknown.status).toBe(404);
+
+    // --- #65: single-recorder behaviour is unchanged ---
+    // Unregister everyone except recorder C, leaving it as the sole registered instance.
+    recorderA.unregister();
+    recorderB.unregister();
+    recorderD.unregister();
+
+    // /live resolves to the sole recorder (the original single-recorder behaviour).
+    const resLive = makeMockRes();
+    await liveHandler(masterReq(null), resLive, noop);
+    expect(resLive.status).toBe(200);
+    expect(resLive.body).toBe("MASTER-C");
+
+    // A channel-scoped request now falls back to the sole recorder regardless of the channelId
+    // in the path, exactly as a lone recorder answered before the registry existed.
+    const resFallback = makeMockRes();
+    await channelHandler(masterReq("anything-at-all"), resFallback, noop);
+    expect(resFallback.status).toBe(200);
+    expect(resFallback.body).toBe("MASTER-C");
+
+    // Leave the shared registry empty for any other spec.
+    recorderC.unregister();
   });
 });
