@@ -2182,6 +2182,103 @@ describe("HLSRecorder, when source is only a media manifest,", () => {
     expect(_m3u8?.indexOf("#EXT-X-VERSION:5")).not.toBe(-1);
     expect(_m3u8?.indexOf("#EXT-X-TARGETDURATION:")).not.toBe(-1);
   });
+  it("should pass through an unrecognized SEGMENT-level tag, round-tripping it to the correct segment", async () => {
+    let LAST_RETURNED_EVENT_DATA: IMseqIncrementEventPayload | any;
+    // A made-up per-segment tag with no @eyevinn/m3u8 handler, placed before one specific segment.
+    const SEG_TAG = `#EXT-X-SEGMENT-NOTE:ID=7`;
+    const TARGET_SEGMENT_INDEX = 5;
+    nock.cleanAll();
+    const _mockHLSSource = new MockLiveM3U8Generator();
+    const config: ISetMultiVariantInput = {
+      videoTracks: vTracks,
+      audioTracks: [],
+      subtitleTracks: [],
+    };
+    let _m3u8: string | null = "";
+    _mockHLSSource.setMultiVariant(config);
+    _mockHLSSource.setInitPlaylistData({
+      MSEQ: 1,
+      DSEQ: 0,
+      TARGET_DUR: 10,
+      START_ON: 0,
+      END_ON: 21,
+      VERSION: 5,
+    });
+    // Emit the unknown tag immediately before the target segment's #EXTINF (stopAfter: false so
+    // the segment itself is still written), and close the playlist as VOD after segment 19.
+    _mockHLSSource.insertAt({
+      replacementString: SEG_TAG,
+      targetSegmentIndex: TARGET_SEGMENT_INDEX,
+      stopAfter: false,
+    });
+    _mockHLSSource.insertAt({
+      replacementString: "#EXT-X-ENDLIST",
+      targetSegmentIndex: 20,
+      stopAfter: true,
+    });
+    nock(mockBaseUri)
+      .persist()
+      .get("/live/level_0.m3u8")
+      .reply(200, () => {
+        const m3u8 = _mockHLSSource.getMediaPlaylistM3U8(EnumStreamType.LIVE, "video-500500");
+        return m3u8;
+      });
+    const recorder = new HLSRecorder(mockBaseUri + "live/level_0.m3u8", {
+      recordDuration: -1,
+      windowSize: -1,
+      vod: true,
+    });
+    recorder.on("mseq-increment", async (data: IMseqIncrementEventPayload) => {
+      LAST_RETURNED_EVENT_DATA = data;
+      let level_0 = parseInt(Object.keys(data.allPlaylistSegments.video)[0]);
+      _m3u8 = await GenerateMediaM3U8(level_0, {
+        allSegments: LAST_RETURNED_EVENT_DATA.allPlaylistSegments,
+        targetDuration: recorder.recorderM3U8TargetDuration,
+        mseq: 0,
+        version: recorder.getAdditionalSourcePlaylistInfo().version,
+        unrecognizedTags: recorder.getAdditionalSourcePlaylistInfo().unrecognizedTags,
+      });
+    });
+    recorder.on("error", (err: any) => {
+      throw new Error("Something Bad Happend (>.<)" + err);
+    });
+
+    spyOn(recorder, "_timer").and.callFake(() => Promise.resolve());
+    await recorder.start();
+
+    // The tag is attributed to the matching segment (by uri) as a verbatim, ordered extraTags entry.
+    const videoKey = Object.keys(LAST_RETURNED_EVENT_DATA.allPlaylistSegments.video)[0];
+    const segList: any[] = LAST_RETURNED_EVENT_DATA.allPlaylistSegments.video[videoKey].segList;
+    const taggedSeg = segList.find(
+      (s: any) => s.uri && s.uri.indexOf("video-500500-seg_5.ts") !== -1
+    );
+    expect(taggedSeg).toBeDefined();
+    expect(taggedSeg.extraTags).toEqual([SEG_TAG]);
+    // Neighbouring segments are untouched.
+    const neighbourSeg = segList.find(
+      (s: any) => s.uri && s.uri.indexOf("video-500500-seg_6.ts") !== -1
+    );
+    expect(neighbourSeg).toBeDefined();
+    expect(neighbourSeg.extraTags).toBeUndefined();
+    // A segment-scoped unknown tag must NOT leak into the playlist-level (header) capture.
+    const sourceInfo = recorder.getAdditionalSourcePlaylistInfo();
+    expect(
+      sourceInfo.unrecognizedTags && sourceInfo.unrecognizedTags["EXT-X-SEGMENT-NOTE"]
+    ).toBeUndefined();
+
+    // ...and it round-trips into the regenerated manifest exactly once, in the right position:
+    // immediately before the target segment's #EXTINF/URI.
+    expect(_m3u8?.indexOf(SEG_TAG)).not.toBe(-1);
+    expect(_m3u8?.split(SEG_TAG).length).toBe(2);
+    const lines = (_m3u8 as string).split("\n");
+    const tagLineIdx = lines.indexOf(SEG_TAG);
+    expect(tagLineIdx).toBeGreaterThan(-1);
+    expect(lines[tagLineIdx + 1].indexOf("#EXTINF")).toBe(0);
+    expect(lines[tagLineIdx + 2].indexOf("video-500500-seg_5.ts")).not.toBe(-1);
+    // The tag appears nowhere in the header (before the first segment URI).
+    const firstSegUriIdx = lines.findIndex((l) => l.indexOf("video-500500-seg_0.ts") !== -1);
+    expect(lines.slice(0, firstSegUriIdx).indexOf(SEG_TAG)).toBe(-1);
+  });
 });
 
 // TODO: Test error/failing cases

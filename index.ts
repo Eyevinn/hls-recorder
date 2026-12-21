@@ -75,6 +75,11 @@ export type Segment = {
     timeOffset: number;
     precise: boolean;
   } | null;
+  // Verbatim, ordered source lines for segment-level HLS tags that @eyevinn/m3u8 did not
+  // recognize (and that no other Segment field already represents). They are captured by a
+  // raw-line pre-pass keyed to this segment and re-emitted immediately before the segment's
+  // #EXTINF/URI so unknown per-segment tags survive a record cycle in their original order.
+  extraTags?: string[];
 };
 
 interface IVideoSegments {
@@ -87,6 +92,8 @@ interface IVideoSegments {
 interface FetchResult extends IAdditionalPlaylistInfo {
   m3u: string;
   mediaSequence: number;
+  // Unrecognized segment-level tags found by the raw-line pre-pass, keyed by segment index.
+  extraSegmentTags?: ISegmentExtraTags;
 }
 
 interface IAudioSegments {
@@ -118,6 +125,20 @@ interface IMediaManifestList {
   [bandwidth: number | string]: string;
 }
 
+// Ordered, verbatim unrecognized segment-level tag lines keyed by their segment's index
+// within a single fetched media playlist (0-based, matching m3u.items.PlaylistItem order).
+interface ISegmentExtraTags {
+  [segmentIndex: number]: string[];
+}
+
+interface IMediaSegmentExtraTags {
+  [bandwidth: number | string]: ISegmentExtraTags;
+}
+
+interface IAudioSegmentExtraTags {
+  [group: string]: { [lang: string]: ISegmentExtraTags };
+}
+
 interface m3u {
   items: any;
   properties: any;
@@ -145,6 +166,38 @@ const RECOGNIZED_PLAYLIST_PROPERTY_KEYS: Set<string> = new Set([
   "targetDuration",
   "version",
   "independentSegments",
+]);
+
+// Raw HLS tag names (as they appear in the manifest, without the leading '#' and without any
+// ':value') that @eyevinn/m3u8 either recognizes as a playlist-level property or handles as a
+// segment-level tag mapped onto a Segment field. The segment-level raw-line pre-pass skips
+// every tag in this set so it captures ONLY genuinely unrecognized segment tags — tags not
+// already represented elsewhere in the Segment model — which keeps output byte-for-byte
+// unchanged for manifests that carry no unknown tags.
+const RECOGNIZED_HLS_TAGS: Set<string> = new Set([
+  // Playlist-level tags recognized by the parser's propertyMap.
+  "EXT-X-ALLOW-CACHE",
+  "EXT-X-I-FRAMES-ONLY",
+  "EXT-X-MEDIA-SEQUENCE",
+  "EXT-X-DISCONTINUITY-SEQUENCE",
+  "EXT-X-PLAYLIST-TYPE",
+  "EXT-X-TARGETDURATION",
+  "EXT-X-VERSION",
+  "EXT-X-INDEPENDENT-SEGMENTS",
+  // Segment-level tags the parser has handlers for (each already mapped onto a Segment field,
+  // except EXT-X-BYTERANGE which the parser consumes; see docs/hls-tag-audit.md).
+  "EXT-X-DISCONTINUITY",
+  "EXT-X-PROGRAM-DATE-TIME",
+  "EXT-X-CUE-OUT",
+  "EXT-X-CUE-OUT-CONT",
+  "EXT-OATCLS-SCTE35",
+  "EXT-X-CUE-IN",
+  "EXT-X-ASSET",
+  "EXT-X-BYTERANGE",
+  "EXT-X-DATERANGE",
+  "EXT-X-KEY",
+  "EXT-X-MAP",
+  "EXT-X-START",
 ]);
 const enum PlayheadState {
   IDLE = 0,
@@ -243,6 +296,11 @@ export class HLSRecorder extends EventEmitter {
   subtitleManifests: IAudioManifestList;
   audioManifests: IAudioManifestList;
   mediaManifests: IMediaManifestList;
+  // Unrecognized segment-level tags for the most recently fetched source playlists, keyed the
+  // same way as the manifest lists above and by segment index within each playlist.
+  mediaSegmentExtraTags: IMediaSegmentExtraTags;
+  audioSegmentExtraTags: IAudioSegmentExtraTags;
+  subtitleSegmentExtraTags: IAudioSegmentExtraTags;
   masterManifest: any;
   playheadState: PlayheadState;
   prevSourceMediaSeq: number;
@@ -320,6 +378,9 @@ export class HLSRecorder extends EventEmitter {
     this.mediaManifests = {};
     this.audioManifests = {};
     this.subtitleManifests = {};
+    this.mediaSegmentExtraTags = {};
+    this.audioSegmentExtraTags = {};
+    this.subtitleSegmentExtraTags = {};
     this.segments = {
       video: {},
       audio: {},
@@ -893,6 +954,12 @@ export class HLSRecorder extends EventEmitter {
           } else {
             segment = this._playlistItemToSegment(playlistItem, segIdx);
           }
+          // Carry over any unrecognized segment-level tags captured for this source segment
+          // (keyed by its index within this fetched playlist) so they round-trip verbatim.
+          const videoExtraTags = this.mediaSegmentExtraTags?.[bw]?.[i];
+          if (videoExtraTags && videoExtraTags.length > 0) {
+            segment.extraTags = videoExtraTags;
+          }
           // Push new segment
           this.segments["video"][bw].segList.push(segment);
           // Allow for event to be emitted when done
@@ -990,6 +1057,11 @@ export class HLSRecorder extends EventEmitter {
           } else {
             audioSegment = this._playlistItemToSegment(playlistItem, segIdx);
           }
+          // Carry over any unrecognized segment-level tags captured for this source segment.
+          const audioExtraTags = this.audioSegmentExtraTags?.[audioGroup]?.[audioLanguage]?.[i];
+          if (audioExtraTags && audioExtraTags.length > 0) {
+            audioSegment.extraTags = audioExtraTags;
+          }
           // Push New Segment Item
           this.segments["audio"][audioGroup][audioLanguage].segList.push(audioSegment);
           // Allow for event to be emitted when done
@@ -1075,6 +1147,12 @@ export class HLSRecorder extends EventEmitter {
             subtitleSegment = this._playlistItemToSegment(playlistItem, segIdx, baseURL);
           } else {
             subtitleSegment = this._playlistItemToSegment(playlistItem, segIdx);
+          }
+          // Carry over any unrecognized segment-level tags captured for this source segment.
+          const subtitleExtraTags =
+            this.subtitleSegmentExtraTags?.[subtitleGroup]?.[subtitleLanguage]?.[i];
+          if (subtitleExtraTags && subtitleExtraTags.length > 0) {
+            subtitleSegment.extraTags = subtitleExtraTags;
           }
           // Push New Segment Item
           this.segments["subtitle"][subtitleGroup][subtitleLanguage].segList.push(subtitleSegment);
@@ -1664,19 +1742,84 @@ export class HLSRecorder extends EventEmitter {
   // handler for them. Recognized tags are remapped to friendly keys (see
   // RECOGNIZED_PLAYLIST_PROPERTY_KEYS); everything else is kept under its raw tag name so we can
   // re-emit it unchanged. The value is preserved exactly as parsed and is NOT interpreted.
-  _extractUnrecognizedPlaylistTags(m3u: m3u): { [tag: string]: any } {
+  // Tags listed in `excludeKeys` were attributed to a specific segment by the segment-level
+  // pre-pass and are re-emitted there instead, so they must NOT also appear in the header.
+  _extractUnrecognizedPlaylistTags(m3u: m3u, excludeKeys?: Set<string>): { [tag: string]: any } {
     const unrecognizedTags: { [tag: string]: any } = {};
     const properties = m3u.properties || {};
     Object.keys(properties).forEach((key) => {
-      if (!RECOGNIZED_PLAYLIST_PROPERTY_KEYS.has(key)) {
-        unrecognizedTags[key] = properties[key];
+      if (RECOGNIZED_PLAYLIST_PROPERTY_KEYS.has(key)) {
+        return;
       }
+      if (excludeKeys && excludeKeys.has(key)) {
+        return;
+      }
+      unrecognizedTags[key] = properties[key];
     });
     return unrecognizedTags;
   }
 
+  // Raw-line pre-pass over a source media playlist. @eyevinn/m3u8 routes every tag it has no
+  // handler for to the playlist-level M3U object and never attaches it to the open segment
+  // (see docs/hls-tag-audit.md), so unrecognized SEGMENT-level tags lose both their per-segment
+  // association and their ordering during parsing. This scan recovers both from the verbatim
+  // manifest text: it buffers unrecognized tag lines and attributes them, in source order, to
+  // the segment opened by the next #EXTINF. Tags that appear in the header before the first
+  // segment stay playlist-level (handled by _extractUnrecognizedPlaylistTags). The returned
+  // `segmentTagKeys` lets the caller drop those segment-scoped tags from the header so they are
+  // never emitted twice. Nothing is interpreted; lines are preserved exactly as written.
+  _extractUnrecognizedSegmentTags(rawManifest: string): {
+    tagsByIndex: ISegmentExtraTags;
+    segmentTagKeys: Set<string>;
+  } {
+    const tagsByIndex: ISegmentExtraTags = {};
+    const segmentTagKeys: Set<string> = new Set();
+    if (!rawManifest) {
+      return { tagsByIndex, segmentTagKeys };
+    }
+    const lines = rawManifest.split(/\r?\n/);
+    let pending: string[] = [];
+    let extinfCount = 0; // number of #EXTINF lines seen so far == index of the NEXT segment
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      // Structural lines the parser swallows; never a segment tag.
+      if (line === "" || line === "#EXTM3U" || line === "#EXT-X-ENDLIST") {
+        continue;
+      }
+      if (line.indexOf("#EXTINF") === 0) {
+        // This #EXTINF opens the segment at index `extinfCount`; flush the tags buffered since
+        // the previous segment to it. Skip the header region before the first segment.
+        if (extinfCount > 0 && pending.length > 0) {
+          tagsByIndex[extinfCount] = pending;
+          pending.forEach((tagLine) => {
+            segmentTagKeys.add(tagLine.slice(1).split(/:(.*)/)[0]);
+          });
+        }
+        pending = [];
+        extinfCount++;
+        continue;
+      }
+      if (line.indexOf("#") === 0) {
+        // Tag key is everything up to the first ':' — mirrors @eyevinn/m3u8's parseLine so our
+        // header de-duplication keys line up with how the parser stored the property.
+        const tagKey = line.slice(1).split(/:(.*)/)[0];
+        if (!RECOGNIZED_HLS_TAGS.has(tagKey)) {
+          pending.push(line);
+        }
+      }
+      // A non-tag line is a segment URI; it does not start or carry extra tags.
+    }
+    return { tagsByIndex, segmentTagKeys };
+  }
+
   async _fetchPlaylistManifest(playlistUri: string): Promise<FetchResult> {
     const parser = m3u8.createStream();
+    // Populated from the verbatim manifest text below, before it is handed to the parser (which
+    // would otherwise discard per-segment position of unrecognized tags).
+    let segmentPrePass: { tagsByIndex: ISegmentExtraTags; segmentTagKeys: Set<string> } = {
+      tagsByIndex: {},
+      segmentTagKeys: new Set(),
+    };
     const controller = new AbortController();
     const timeout = setTimeout(() => {
       debug(`Request Timeout! Aborting Request to ${playlistUri}`);
@@ -1706,6 +1849,9 @@ export class HLSRecorder extends EventEmitter {
         debug(`Detected source HLS stream type to be: LIVE`);
         this.sourcePlaylistType = PlaylistType.LIVE;
       }
+      // Scan the raw text for unrecognized segment-level tags BEFORE parsing, since the parser
+      // drops their per-segment association (see _extractUnrecognizedSegmentTags).
+      segmentPrePass = this._extractUnrecognizedSegmentTags(text);
       str2stream(text).pipe(parser);
     } catch (err) {
       debug(`Error: Request failed to ${playlistUri}.\nFull Error -> ${err}`);
@@ -1721,7 +1867,11 @@ export class HLSRecorder extends EventEmitter {
             mediaSequence: m3u.get("mediaSequence"),
             independentSegments: m3u.get("independentSegments"),
             version: m3u.get("version"),
-            unrecognizedTags: this._extractUnrecognizedPlaylistTags(m3u),
+            unrecognizedTags: this._extractUnrecognizedPlaylistTags(
+              m3u,
+              segmentPrePass.segmentTagKeys
+            ),
+            extraSegmentTags: segmentPrePass.tagsByIndex,
           };
           resolve(result);
         } catch (exc) {
@@ -1739,6 +1889,8 @@ export class HLSRecorder extends EventEmitter {
   _appendToMediaManifests(resultsList: FetchResult[]): IMediaManifestList {
     let LIST: IMediaManifestList = {};
     let bandwidths: string[] = [];
+    // Rebuilt every fetch cycle in lock-step with the manifest list.
+    this.mediaSegmentExtraTags = {};
     if (this.livePlaylistUris) {
       bandwidths = Object.keys(this.livePlaylistUris["video"]);
     }
@@ -1748,6 +1900,7 @@ export class HLSRecorder extends EventEmitter {
       let m3u8Str = resultsList.shift();
       if (m3u8Str) {
         LIST[bw] = m3u8Str.m3u;
+        this.mediaSegmentExtraTags[bw] = m3u8Str.extraSegmentTags || {};
       }
     }
 
@@ -1757,6 +1910,7 @@ export class HLSRecorder extends EventEmitter {
   _appendToAudioManifests(resultsList: FetchResult[]): IAudioManifestList {
     let LIST: IAudioManifestList = {};
     let groups: string[] = [];
+    this.audioSegmentExtraTags = {};
 
     if (this.livePlaylistUris) {
       groups = Object.keys(this.livePlaylistUris["audio"]);
@@ -1778,6 +1932,10 @@ export class HLSRecorder extends EventEmitter {
             LIST[group][lang] = "";
           }
           LIST[group][lang] = m3u8Str.m3u;
+          if (!this.audioSegmentExtraTags[group]) {
+            this.audioSegmentExtraTags[group] = {};
+          }
+          this.audioSegmentExtraTags[group][lang] = m3u8Str.extraSegmentTags || {};
         }
       }
     }
@@ -1787,6 +1945,7 @@ export class HLSRecorder extends EventEmitter {
   _appendToSubtitleManifests(resultsList: FetchResult[]): IAudioManifestList {
     let LIST: IAudioManifestList = {};
     let groups: string[] = [];
+    this.subtitleSegmentExtraTags = {};
 
     if (this.livePlaylistUris) {
       groups = Object.keys(this.livePlaylistUris["subtitle"]);
@@ -1808,6 +1967,10 @@ export class HLSRecorder extends EventEmitter {
             LIST[group][lang] = "";
           }
           LIST[group][lang] = m3u8Str.m3u;
+          if (!this.subtitleSegmentExtraTags[group]) {
+            this.subtitleSegmentExtraTags[group] = {};
+          }
+          this.subtitleSegmentExtraTags[group][lang] = m3u8Str.extraSegmentTags || {};
         }
       }
     }
