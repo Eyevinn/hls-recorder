@@ -72,6 +72,7 @@ const opts = {
   recordDuration: 4000, // seconds | -1 for infinite | Default = -1
   windowSize: 240000, // seconds | -1 for infinite* (will fallback to Default if source is not EVENT or VOD type) | Default = 300000
   vod: true // insert EXT-X-ENDLIST on end (creating a VOD)
+};
 const recorder = new HLSRecorder(source, opts);
 
 recorder.on("mseq-increment", mseq => {
