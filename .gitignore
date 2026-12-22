@@ -5,3 +5,5 @@ test-server.ts
 todo.md
 demo.ts
 dev-files
+.nyc_output
+coverage
