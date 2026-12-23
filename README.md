@@ -206,6 +206,7 @@ const chB = new HLSRecorder(sourceB, { channelId: "b" });
 chA.setRestifyServer(restify);
 chB.setRestifyServer(restify); // reuses the same server
 chA.listen(8001);
+chB.listen(8001); // no second bind; marks chB as served so its stop() takes part in teardown
 // Playback: http://localhost:8001/channels/a/master.m3u8 and .../channels/b/master.m3u8
 ```
 

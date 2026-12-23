@@ -62,6 +62,7 @@ const run = async () => {
    *   chA.start();
    *   chB.start();
    *   chA.listen(1377);
+   *   chB.listen(1377); // no second bind; marks chB as served so its stop() takes part in teardown
    *   // Playback:
    *   //   http://localhost:1377/channels/a/master.m3u8
    *   //   http://localhost:1377/channels/b/master.m3u8
