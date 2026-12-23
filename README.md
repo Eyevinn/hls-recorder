@@ -72,6 +72,7 @@ const opts = {
   recordDuration: 4000, // seconds | -1 for infinite | Default = -1
   windowSize: 240000, // seconds | -1 for infinite* (will fallback to Default if source is not EVENT or VOD type) | Default = 300000
   vod: true // insert EXT-X-ENDLIST on end (creating a VOD)
+};
 const recorder = new HLSRecorder(source, opts);
 
 recorder.on("mseq-increment", mseq => {
@@ -205,6 +206,7 @@ const chB = new HLSRecorder(sourceB, { channelId: "b" });
 chA.setRestifyServer(restify);
 chB.setRestifyServer(restify); // reuses the same server
 chA.listen(8001);
+chB.listen(8001); // no second bind; marks chB as served so its stop() takes part in teardown
 // Playback: http://localhost:8001/channels/a/master.m3u8 and .../channels/b/master.m3u8
 ```
 

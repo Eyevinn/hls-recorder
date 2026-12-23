@@ -45,6 +45,31 @@ const run = async () => {
   /* (!) Be sure to have 'restify' imported first */
   //recorder.setRestifyServer(restify);
   //recorder.listen(1377); // Playback at "http://localhost:1377/live/master.m3u8"
+
+  /**
+   * Sharing one restify server across multiple recorders
+   * -----------------------------------------------------
+   * Every HLSRecorder in the same process shares a single restify server, created lazily by the
+   * first setRestifyServer() call; later callers reuse it and the playback routes are attached
+   * only once. Give each recorder a distinct `channelId` so the shared server can dispatch
+   * GET /channels/:channelId/:file to the recorder that owns that channel. The channel-agnostic
+   * GET /live/:file route only resolves when a single recorder is registered.
+   *
+   *   const chA = new HLSRecorder(URI2, { ...rec_opts, channelId: "a" });
+   *   const chB = new HLSRecorder(URI7, { ...rec_opts, channelId: "b" });
+   *   chA.setRestifyServer(restify);
+   *   chB.setRestifyServer(restify); // reuses the same server; the port binds at most once
+   *   chA.start();
+   *   chB.start();
+   *   chA.listen(1377);
+   *   chB.listen(1377); // no second bind; marks chB as served so its stop() takes part in teardown
+   *   // Playback:
+   *   //   http://localhost:1377/channels/a/master.m3u8
+   *   //   http://localhost:1377/channels/b/master.m3u8
+   *   //
+   *   // The server is reference-counted: chA.stop() leaves it up for chB, and chB.stop()
+   *   // (the last remaining recorder) is what finally closes the shared server.
+   */
 };
 /**********************
  * Run Driver function
