@@ -2503,3 +2503,101 @@ describe("HLSRecorder, when a demuxed source has video/audio media-sequences tha
     });
   });
 });
+
+// _extractUnrecognizedSegmentTags: per-segment attribution of unknown tags, including the
+// HLS-legal placement of a segment tag BETWEEN its #EXTINF and its URI.
+describe("HLSRecorder._extractUnrecognizedSegmentTags, segment-tag attribution,", () => {
+  let recorder: HLSRecorder;
+  beforeEach(() => {
+    recorder = new HLSRecorder(mockLiveUri, {
+      recordDuration: -1,
+      windowSize: -1,
+      vod: true,
+    });
+  });
+  afterEach(() => {
+    nock.cleanAll();
+  });
+
+  it("attributes a tag placed AFTER a segment's URI (before the next #EXTINF) to the next segment", () => {
+    const manifest = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXTINF:10.0,",
+      "a.ts",
+      "#EXT-X-GAP",
+      "#EXTINF:10.0,",
+      "b.ts",
+      "#EXTINF:10.0,",
+      "c.ts",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    const { tagsByIndex, segmentTagKeys } = recorder._extractUnrecognizedSegmentTags(manifest);
+    // #EXT-X-GAP sits after a.ts and before b.ts's #EXTINF -> it belongs to b.ts (index 1).
+    expect(tagsByIndex).toEqual({ 1: ["#EXT-X-GAP"] });
+    expect(segmentTagKeys.has("EXT-X-GAP")).toBe(true);
+  });
+
+  it("attributes a tag placed BETWEEN a MIDDLE segment's #EXTINF and its URI to THAT segment", () => {
+    // #EXTINF / a.ts / #EXTINF / #EXT-X-GAP / b.ts / #EXTINF / c.ts
+    // The old (flush-on-#EXTINF) logic wrongly moved #EXT-X-GAP from b.ts to c.ts, marking the
+    // good segment a gap and missing the real one. The tag must land on b.ts (index 1).
+    const manifest = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXTINF:10.0,",
+      "a.ts",
+      "#EXTINF:10.0,",
+      "#EXT-X-GAP",
+      "b.ts",
+      "#EXTINF:10.0,",
+      "c.ts",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    const { tagsByIndex, segmentTagKeys } = recorder._extractUnrecognizedSegmentTags(manifest);
+    expect(tagsByIndex).toEqual({ 1: ["#EXT-X-GAP"] });
+    // The good segments carry no extra tags.
+    expect(tagsByIndex[0]).toBeUndefined();
+    expect(tagsByIndex[2]).toBeUndefined();
+    expect(segmentTagKeys.has("EXT-X-GAP")).toBe(true);
+  });
+
+  it("attributes a tag placed BETWEEN the LAST segment's #EXTINF and its URI to the last segment (not dropped to the header)", () => {
+    // #EXTINF / a.ts / #EXTINF / #EXT-X-GAP / b.ts   (b.ts is the final segment)
+    // The old logic never flushed (no trailing #EXTINF), so the tag was lost from the segment and
+    // leaked into the playlist-level capture. It must now land on b.ts (index 1).
+    const manifest = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXTINF:10.0,",
+      "a.ts",
+      "#EXTINF:10.0,",
+      "#EXT-X-GAP",
+      "b.ts",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    const { tagsByIndex, segmentTagKeys } = recorder._extractUnrecognizedSegmentTags(manifest);
+    expect(tagsByIndex).toEqual({ 1: ["#EXT-X-GAP"] });
+    expect(segmentTagKeys.has("EXT-X-GAP")).toBe(true);
+  });
+
+  it("treats tags BEFORE the first #EXTINF as header tags, never attributing them to a segment", () => {
+    const manifest = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXT-X-CUSTOM-HEADER:yes",
+      "#EXTINF:10.0,",
+      "a.ts",
+      "#EXTINF:10.0,",
+      "b.ts",
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+    const { tagsByIndex, segmentTagKeys } = recorder._extractUnrecognizedSegmentTags(manifest);
+    expect(tagsByIndex).toEqual({});
+    expect(segmentTagKeys.has("EXT-X-CUSTOM-HEADER")).toBe(false);
+  });
+});

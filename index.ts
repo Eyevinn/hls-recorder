@@ -1779,7 +1779,7 @@ export class HLSRecorder extends EventEmitter {
     }
     const lines = rawManifest.split(/\r?\n/);
     let pending: string[] = [];
-    let extinfCount = 0; // number of #EXTINF lines seen so far == index of the NEXT segment
+    let extinfCount = 0; // number of #EXTINF lines seen so far; the open segment's index is extinfCount - 1
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       // Structural lines the parser swallows; never a segment tag.
@@ -1787,15 +1787,13 @@ export class HLSRecorder extends EventEmitter {
         continue;
       }
       if (line.indexOf("#EXTINF") === 0) {
-        // This #EXTINF opens the segment at index `extinfCount`; flush the tags buffered since
-        // the previous segment to it. Skip the header region before the first segment.
-        if (extinfCount > 0 && pending.length > 0) {
-          tagsByIndex[extinfCount] = pending;
-          pending.forEach((tagLine) => {
-            segmentTagKeys.add(tagLine.slice(1).split(/:(.*)/)[0]);
-          });
+        // Entering the segment at index `extinfCount`. Tags buffered before the FIRST #EXTINF are
+        // playlist-level header tags, not segment tags, so drop them here. Tags buffered between
+        // segments (after the previous URI) are kept — they apply to the next segment's URI and are
+        // attributed when that URI line is reached below.
+        if (extinfCount === 0) {
+          pending = [];
         }
-        pending = [];
         extinfCount++;
         continue;
       }
@@ -1806,8 +1804,19 @@ export class HLSRecorder extends EventEmitter {
         if (!RECOGNIZED_HLS_TAGS.has(tagKey)) {
           pending.push(line);
         }
+        continue;
       }
-      // A non-tag line is a segment URI; it does not start or carry extra tags.
+      // A non-tag line is a segment URI. In HLS, media segment tags — whether placed after the
+      // previous URI or between this segment's #EXTINF and its URI — apply to this URI. Attribute
+      // every buffered tag to this segment (index extinfCount - 1) when the URI line is reached.
+      if (extinfCount > 0 && pending.length > 0) {
+        const segmentIndex = extinfCount - 1;
+        tagsByIndex[segmentIndex] = pending;
+        pending.forEach((tagLine) => {
+          segmentTagKeys.add(tagLine.slice(1).split(/:(.*)/)[0]);
+        });
+      }
+      pending = [];
     }
     return { tagsByIndex, segmentTagKeys };
   }
