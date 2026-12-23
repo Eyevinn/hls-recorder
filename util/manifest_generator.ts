@@ -121,6 +121,13 @@ const _segmentToString = (seg: Segment): string => {
     }
     m3u8 += "\n";
   }
+  // Re-emit unrecognized segment-level tags verbatim, in source order, immediately before this
+  // segment's #EXTINF/URI so they survive a record cycle at the right position (see issue #61).
+  if (seg.extraTags && seg.extraTags.length > 0) {
+    seg.extraTags.forEach((tag) => {
+      m3u8 += tag + "\n";
+    });
+  }
   if (seg.uri) {
     m3u8 += "#EXTINF:" + seg.duration?.toFixed(3) + ",\n";
     m3u8 += seg.uri + "\n";
